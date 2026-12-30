@@ -1,0 +1,34 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// The 6 renamed uint.U{128,256,512}.{format_hex_lower_into,to_hex_bytes_lower} functions gain a defaulted trailing `case: std.enc.Case = .Lower` parameter, so existing calls keep compiling while function-value references must match the new arity.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: [
+        .Rename { from: "uint.U128.format_hex_lower_into", to: "uint.U128.format_hex_into", origin: .Blood }
+        .Rename { from: "uint.U128.to_hex_bytes_lower", to: "uint.U128.to_hex_bytes", origin: .Blood }
+        .Rename { from: "uint.U128.to_u64_wrapping", to: "uint.U128.low_u64", origin: .Blood }
+        .Rename { from: "uint.U256.format_hex_lower_into", to: "uint.U256.format_hex_into", origin: .Blood }
+        .Rename { from: "uint.U256.to_hex_bytes_lower", to: "uint.U256.to_hex_bytes", origin: .Blood }
+        .Rename { from: "uint.U256.to_u128_wrapping", to: "uint.U256.low_u128", origin: .Blood }
+        .Rename { from: "uint.U256.to_u64_wrapping", to: "uint.U256.low_u64", origin: .Blood }
+        .Rename { from: "uint.U512.format_hex_lower_into", to: "uint.U512.format_hex_into", origin: .Blood }
+        .Rename { from: "uint.U512.to_hex_bytes_lower", to: "uint.U512.to_hex_bytes", origin: .Blood }
+        .Rename { from: "uint.U512.to_u128_wrapping", to: "uint.U512.low_u128", origin: .Blood }
+        .Rename { from: "uint.U512.to_u256_wrapping", to: "uint.U512.low_u256", origin: .Blood }
+        .Rename { from: "uint.U512.to_u64_wrapping", to: "uint.U512.low_u64", origin: .Blood }
+        .Note { symbol: "uint.U128.format_hex_upper_into", message: "removed; call uint.U128.format_hex_into(x, mut out, .Upper) or x.format_hex_into(mut out, .Upper)", origin: .Blood }
+        .Note { symbol: "uint.U128.one", message: "removed; use uint.U128.ONE", origin: .Blood }
+        .Note { symbol: "uint.U128.to_hex_bytes_upper", message: "removed; call uint.U128.to_hex_bytes(x, .Upper) or x.to_hex_bytes(.Upper)", origin: .Blood }
+        .Note { symbol: "uint.U128.zero", message: "removed; use uint.U128.ZERO", origin: .Blood }
+        .Note { symbol: "uint.U256.format_hex_upper_into", message: "removed; call uint.U256.format_hex_into(x, mut out, .Upper) or x.format_hex_into(mut out, .Upper)", origin: .Blood }
+        .Note { symbol: "uint.U256.one", message: "removed; use uint.U256.ONE", origin: .Blood }
+        .Note { symbol: "uint.U256.to_hex_bytes_upper", message: "removed; call uint.U256.to_hex_bytes(x, .Upper) or x.to_hex_bytes(.Upper)", origin: .Blood }
+        .Note { symbol: "uint.U256.zero", message: "removed; use uint.U256.ZERO", origin: .Blood }
+        .Note { symbol: "uint.U512.format_hex_upper_into", message: "removed; call uint.U512.format_hex_into(x, mut out, .Upper) or x.format_hex_into(mut out, .Upper)", origin: .Blood }
+        .Note { symbol: "uint.U512.one", message: "removed; use uint.U512.ONE", origin: .Blood }
+        .Note { symbol: "uint.U512.to_hex_bytes_upper", message: "removed; call uint.U512.to_hex_bytes(x, .Upper) or x.to_hex_bytes(.Upper)", origin: .Blood }
+        .Note { symbol: "uint.U512.zero", message: "removed; use uint.U512.ZERO", origin: .Blood }
+    ]
+}
