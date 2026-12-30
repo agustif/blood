@@ -44,6 +44,7 @@ pub enum RuleId {
     TooManyParams, ResultStrReturn, EnumNoneVariant, RetiredCodenamePrefix,
     ForwardingTwin, StrToBytesForwarder, TrivialAlias, TrivialIsPredicate,
     DefaultBoilerplate, IntoParamOrder, LexTryParse,
+    RaceChannelRecv,
 }
 
 /// Fixed 128-bit bitmask of `RuleId` values indexed by `RuleId.wire_ordinal()` (`0..RULE_MASK_CAP`).
@@ -104,7 +105,7 @@ priv enum RuleScope { Intrinsic, WholeBranch }
 priv struct RuleMeta { rule: RuleId, tier: LintTier, severity: Severity, scope: RuleScope = RuleScope.Intrinsic }
 
 /// In `RuleId` order: `rule_meta` indexes it by `wire_ordinal()`, and a test holds the parity.
-priv const RULE_META: [RuleMeta; 81] = [
+priv const RULE_META: [RuleMeta; 82] = [
     RuleMeta { rule: RuleId.BoolParamFlag, tier: LintTier.Style, severity: Severity.Advice },
     RuleMeta { rule: RuleId.UnusedLocal, tier: LintTier.Correctness, severity: Severity.Warning },
     RuleMeta { rule: RuleId.ShadowedParam, tier: LintTier.Style, severity: Severity.Advice },
@@ -207,6 +208,10 @@ priv const RULE_META: [RuleMeta; 81] = [
     RuleMeta { rule: .DefaultBoilerplate, tier: .Style, severity: .Advice },
     RuleMeta { rule: .IntoParamOrder, tier: .Style, severity: .Advice },
     RuleMeta { rule: .LexTryParse, tier: .Style, severity: .Advice },
+    // Advice, not warning: Blood has no per-item suppression, `std/sync/channel_tests.blood`
+    // intentionally races an empty `ch.recv()` to test cancellation, and the walk conservatively
+    // descends into closures (see #9487).
+    RuleMeta { rule: .RaceChannelRecv, tier: .Correctness, severity: .Advice },
 ]
 
 priv fn rule_fix(r: RuleId) -> Option<LintFix> {
