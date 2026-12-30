@@ -1,0 +1,14 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - `pub impl`, `@derive pub impl`, and `pub` on `impl` methods or `layer`
+//   operations are now rejected with `syntax_error` (joining `priv` on `impl`
+//   methods and `layer` operations, including `@intrinsic` `impl` signatures).
+//   Remove the `pub` or `priv` marker; `impl` blocks stay bare and operation
+//   visibility is declared on the `trait` or `service`.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: []
+}
