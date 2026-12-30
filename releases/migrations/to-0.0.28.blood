@@ -2,6 +2,13 @@
 //
 // Struct-field additions and behavioral changes are recorded as type-keyed
 // `.Note` entries because fields are not top-level items.
+//
+// Non-symbol CLI and target changes (no symbol rule applies):
+// - `--target wasm32-wasip2` and other non-`wasip1` numbered WASI triples
+//   (such as `wasm32-wasip3`, `wasm32-wasip0`, `wasm32-wasi1`, and
+//   `wasm32-wasi2`) are now rejected as unrecognized instead of silently
+//   aliasing to `wasm32-wasip1`. Use `wasm32-wasip1`, `wasm32-wasi`, `wasi`,
+//   `wasip1`, `wasm32-unknown-wasip1`, or `wasm32-unknown-wasi` instead.
 
 Migration {
     schema_version: 1
