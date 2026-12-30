@@ -91,8 +91,9 @@ pub fn ContentDigest.load_le(raw: [u8], at: u64) -> Option<ContentDigest> {
 }
 
 /// Format 48 restricts `ImplOwnership.Marker` to `@derive` stubs and sets
-/// `SigShellRow.is_private` for bare `impl`s referencing private traits, trait args, target
-/// types, or generic bounds, bumping `FORM_VERSION` to 6, `blood.drive.checkout-content.v8`, and
+/// `SigShellRow.is_private` for bare and `@derive` `impl`s referencing private traits, trait
+/// args, target types, or generic bounds, bumping `FORM_VERSION` to 6,
+/// `blood.drive.checkout-content.v8`, and
 /// `blood.drive.checkout-policy.v6`.
 /// Format 47 adds `SigValue.Make{Struct,Enum}.used_default` (`b2.sig.v17`),
 /// `FrontTypesAnswer.Checked.{folded, op_folded}`, `BodyMemberSealed.spliced`,
