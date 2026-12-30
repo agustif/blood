@@ -48,6 +48,15 @@ priv const ASSOC_RETAIN: u64 = 1u64
 /// `NSEventTypeApplicationDefined`, the host's own wake sentinel (`post_wakeup_event`).
 priv const EVENT_APPLICATION_DEFINED: u64 = 15u64
 
+/// An Objective-C class (`Class`).
+@derive(Copy)
+@repr(transparent) priv struct Class { priv raw: u64 }
+/// An Objective-C selector (`SEL`).
+@derive(Copy)
+@repr(transparent) priv struct Sel { priv raw: u64 }
+/// `NSPoint` (`CGPoint` on 64-bit Darwin), passed by value.
+@derive(Copy)
+@repr(C) priv struct Point { x: f64, y: f64 }
 /// A borrowed Objective-C object the main thread reads inside one call; never stored in Blood.
 @derive(Copy)
 @repr(transparent) priv struct Obj { priv raw: u64 }
@@ -61,21 +70,21 @@ priv const EVENT_APPLICATION_DEFINED: u64 = 15u64
 @target(os: "macos")
 pub extern service DocumentsSys {
     priv fn on_main() -> i32 = "pthread_main_np"
-    priv fn sel_register(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName"
-    priv fn get_class(name: std.ffi.CStr) -> Option<objc.ObjcClass> = "objc_getClass"
+    priv fn sel_register(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    priv fn get_class(name: std.ffi.CStr) -> Option<Class> = "objc_getClass"
     priv fn pool_push() -> Option<Pool> = "objc_autoreleasePoolPush"
     priv fn pool_pop(pool: Pool) = "objc_autoreleasePoolPop"
     priv fn release(obj: Obj) = "objc_release"
-    priv fn add_method(cls: objc.ObjcClass, sel: objc.ObjcSel, imp: objc.Imp, types: std.ffi.CStr) -> u8 = "class_addMethod"
-    priv fn instance_method(cls: objc.ObjcClass, sel: objc.ObjcSel) -> u64 = "class_getInstanceMethod"
-    priv fn set_assoc(owner: objc.ObjcClass, key: objc.ObjcSel, value: Obj, policy: u64) = "objc_setAssociatedObject"
-    priv fn get_assoc(owner: objc.ObjcClass, key: objc.ObjcSel) -> Option<Obj> = "objc_getAssociatedObject"
+    priv fn add_method(cls: Class, sel: Sel, imp: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>, Option<Obj>) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    priv fn instance_method(cls: Class, sel: Sel) -> u64 = "class_getInstanceMethod"
+    priv fn set_assoc(owner: Class, key: Sel, value: Obj, policy: u64) = "objc_setAssociatedObject"
+    priv fn get_assoc(owner: Class, key: Sel) -> Option<Obj> = "objc_getAssociatedObject"
     @c_symbol("blood_ui_documents_open_urls")
-    priv fn open_urls_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>) -> ()>
+    priv fn open_urls_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>, Option<Obj>) -> ()>
 
-    @objc_class("NSMutableArray") priv fn array_cls() -> objc.ObjcClass
-    @objc_class("NSEvent") priv fn event_cls() -> objc.ObjcClass
-    @objc("new") priv fn new_array(cls: objc.ObjcClass) -> Option<Obj>
+    @objc_class("NSMutableArray") priv fn array_cls() -> Class
+    @objc_class("NSEvent") priv fn event_cls() -> Class
+    @objc("new") priv fn new_array(cls: Class) -> Option<Obj>
     @objc("count") priv fn count(a: Obj) -> u64
     @objc("objectAtIndex:") priv fn at(a: Obj, i: u64) -> Option<Obj>
     @objc("addObject:") priv fn add(a: Obj, item: Obj)
@@ -84,7 +93,7 @@ pub extern service DocumentsSys {
     @objc("path") priv fn path(url: Obj) -> Option<Obj>
     @objc("UTF8String") priv fn utf8(text: Obj) -> Option<std.ffi.CStr>
     @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
-    priv fn other_event(cls: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, data1: i64, data2: i64) -> Option<Obj>
+    priv fn other_event(cls: Class, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, data1: i64, data2: i64) -> Option<Obj>
     @objc("postEvent:atStart:") priv fn post_event(app: Obj, event: Obj, at_start: bool)
 }
 
@@ -109,13 +118,13 @@ pub fn pending() -> u64 needs { Host } { Host.pending() }
 /// Takes the waiting paths; see `Host.take`.
 pub fn take() -> Vec<str> needs { Host } { Host.take() }
 
-priv fn sel(name: str) -> objc.ObjcSel needs { DocumentsSys } {
+priv fn sel(name: str) -> Sel needs { DocumentsSys } {
     provide { std.mem.Arena } {
         DocumentsSys.sel_register(std.ffi.CStr.from_str(name) catch { _ => std.ffi.cstr_static("") })
     }
 }
 
-priv fn host_class() -> Option<objc.ObjcClass> needs { DocumentsSys } {
+priv fn host_class() -> Option<Class> needs { DocumentsSys } {
     provide { std.mem.Arena } {
         DocumentsSys.get_class(std.ffi.CStr.from_str(HOST_DELEGATE) catch { _ => std.ffi.cstr_static("") })
     }
@@ -130,30 +139,28 @@ priv fn queue() -> Option<Obj> needs { DocumentsSys } {
 /// `-[UiAppDelegate application:openURLs:]`: queues each file URL's path and wakes the `ui` loop.
 /// AppKit calls it on the main thread, inside the host's event pump.
 @c_fn("blood_ui_documents_open_urls")
-pub fn open_urls_imp(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, app: Option<Obj>, urls: Option<Obj>) {
-    provide { DocumentsSys } {
-        let .Some(list) = urls else { return }
-        let .Some(q) = queue() else { return }
-        let n = DocumentsSys.count(list)
-        let queued = false
-        for i in 0..n {
-            if DocumentsSys.at(list, i) is .Some(url) {
-                if DocumentsSys.is_file_url(url) {
-                    if DocumentsSys.path(url) is .Some(p) {
-                        DocumentsSys.add(q, p)
-                        queued = true
-                    }
+pub fn open_urls_imp(this: std.ffi.Ptr<u8>, cmd: Sel, app: Option<Obj>, urls: Option<Obj>) needs { DocumentsSys } {
+    let .Some(list) = urls else { return }
+    let .Some(q) = queue() else { return }
+    let n = DocumentsSys.count(list)
+    let queued = false
+    for i in 0..n {
+        if DocumentsSys.at(list, i) is .Some(url) {
+            if DocumentsSys.is_file_url(url) {
+                if DocumentsSys.path(url) is .Some(p) {
+                    DocumentsSys.add(q, p)
+                    queued = true
                 }
             }
         }
-        if queued { wake(app) }
     }
+    if queued { wake(app) }
 }
 
 /// Posts the host's wake sentinel so a blocked `Runner.next` / `WindowHost.wait` returns now.
 priv fn wake(app: Option<Obj>) needs { DocumentsSys } {
     let .Some(target) = app else { return }
-    let ev = DocumentsSys.other_event(DocumentsSys.event_cls(), EVENT_APPLICATION_DEFINED, move objc.CgPoint { x: 0.0, y: 0.0 }, 0u64, 0.0, 0i64, .None, 0i16, 0i64, 0i64)
+    let ev = DocumentsSys.other_event(DocumentsSys.event_cls(), EVENT_APPLICATION_DEFINED, move Point { x: 0.0f64, y: 0.0f64 }, 0u64, 0.0, 0i64, .None, 0i16, 0i64, 0i64)
     if ev is .Some(e) { DocumentsSys.post_event(target, e, false) }
 }
 
@@ -164,7 +171,8 @@ priv fn install_darwin() -> Installed needs { DocumentsSys } {
     if DocumentsSys.get_assoc(cls, key) is .Some(_) { return .Ready }
     let open_urls = sel(OPEN_URLS)
     if DocumentsSys.instance_method(cls, open_urls) != 0u64 { return .HostHandles }
-    let .Some(imp) = objc.Imp.from_c_fn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>) -> ()>(DocumentsSys.open_urls_cb()) else { return .Failed }
+    let imp = DocumentsSys.open_urls_cb()
+    if imp.is_null() { return .Failed }
     let .Some(arr) = DocumentsSys.new_array(DocumentsSys.array_cls()) else { return .Failed }
     // The class keeps the queue (retained by the association); drop the `+1` from `new`.
     DocumentsSys.set_assoc(cls, key, arr, ASSOC_RETAIN)

@@ -18,15 +18,17 @@ test "Host.Memory queues paths in order and take drains them" {
 
 @target(os: "macos")
 priv extern service TestCocoa {
-    @objc_class("NSObject") fn object_cls() -> objc.ObjcClass
-    @objc_class("NSURL") fn url_cls() -> objc.ObjcClass
-    @objc_class("NSString") fn string_cls() -> objc.ObjcClass
-    @objc_class("NSMutableArray") fn array_cls() -> objc.ObjcClass
-    @objc("new") fn new_obj(cls: objc.ObjcClass) -> Option<Obj>
-    @objc("stringWithUTF8String:") fn string(cls: objc.ObjcClass, text: std.ffi.CStr) -> Option<Obj>
-    @objc("URLWithString:") fn url(cls: objc.ObjcClass, text: Obj) -> Option<Obj>
+    @objc_class("NSObject") fn object_cls() -> Class
+    @objc_class("NSURL") fn url_cls() -> Class
+    @objc_class("NSString") fn string_cls() -> Class
+    @objc_class("NSMutableArray") fn array_cls() -> Class
+    @objc("new") fn new_obj(cls: Class) -> Option<Obj>
+    @objc("stringWithUTF8String:") fn string(cls: Class, text: std.ffi.CStr) -> Option<Obj>
+    @objc("URLWithString:") fn url(cls: Class, text: Obj) -> Option<Obj>
     @objc("addObject:") fn add(a: Obj, item: Obj)
     @objc("application:openURLs:") fn open_urls(delegate: Obj, app: Option<Obj>, urls: Obj)
+    fn allocate_pair(superclass: Class, name: std.ffi.CStr, extra: u64) -> Option<Class> = "objc_allocateClassPair"
+    fn register_pair(cls: Class) = "objc_registerClassPair"
     fn release(obj: Obj) = "objc_release"
     fn pool_push() -> Option<Pool> = "objc_autoreleasePoolPush"
     fn pool_pop(pool: Pool) = "objc_autoreleasePoolPop"
@@ -58,14 +60,14 @@ priv fn send_open(delegate: Obj, texts: [str]) needs { TestCocoa } fails { std.M
 
 test "Host.Live adds application:openURLs: to the host delegate class and delivers decoded file paths" {
     if std.os.target_os() == 1u8 {
-        provide { DocumentsSys, Host.Live, TestCocoa, objc.ClassRuntime } {
+        provide { DocumentsSys, Host.Live, TestCocoa } {
             // No `ui` host in this test binary: nothing to install on, nothing pending.
             assert install() == Installed.NoHost
             assert pending() == 0u64 && take().len() == 0u64
 
             // A stand-in delegate class under the host's name.
-            let .Ok(b) = objc.allocate_class(TestCocoa.object_cls(), "UiAppDelegate") else { assert false; return }
-            let _ = objc.register_class(move b)
+            let .Some(made) = TestCocoa.allocate_pair(TestCocoa.object_cls(), std.ffi.cstr_static("UiAppDelegate"), 0u64) else { assert false; return }
+            TestCocoa.register_pair(made)
             assert install() == Installed.Ready
             assert install() == Installed.Ready
             assert pending() == 0u64
