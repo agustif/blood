@@ -2,8 +2,8 @@
 ///
 /// macOS asks an application to open documents with an Apple event that AppKit turns into
 /// `-[NSApplicationDelegate application:openURLs:]`. The `ui` host's delegate class
-/// (`UiAppDelegate`, `pkg/ui/mac/shell_mac.m`) does not implement it, so the paths are dropped and
-/// AppKit shows its "cannot open files" alert. `install` adds that method to the host's delegate
+/// (`UiAppDelegate`, `pkg/ui/mac/shell_mac.m`) does not implement it, so the paths never
+/// reach the app. `install` adds that method to the host's delegate
 /// class through the Objective-C runtime, from Blood; the method queues the file paths, and
 /// `take` hands them to the app.
 ///
@@ -31,17 +31,12 @@ pub enum Installed {
     Failed,
 }
 
-/// `std.os.target_os()` tag for every Darwin target.
-priv const OS_DARWIN: u8 = 1u8
-
 /// The `ui` macOS host's application delegate class.
 priv const HOST_DELEGATE: str = "UiAppDelegate"
 /// The delegate method AppKit calls with the documents to open.
 priv const OPEN_URLS: str = "application:openURLs:"
 /// Never sent; its unique selector address keys the queue on the delegate class.
 priv const QUEUE_KEY: str = "blood_ui_documents_queue"
-/// `void (id self, SEL _cmd, NSApplication *app, NSArray<NSURL *> *urls)`.
-priv const OPEN_URLS_TYPES: str = "v@:@@"
 
 /// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`.
 priv const ASSOC_RETAIN: u64 = 1u64
@@ -118,22 +113,41 @@ pub fn pending() -> u64 needs { Host } { Host.pending() }
 /// Takes the waiting paths; see `Host.take`.
 pub fn take() -> Vec<str> needs { Host } { Host.take() }
 
-priv fn sel(name: str) -> Sel needs { DocumentsSys } {
-    provide { std.mem.Arena } {
-        DocumentsSys.sel_register(std.ffi.CStr.from_str(name) catch { _ => std.ffi.cstr_static("") })
+// `std.os.target_os() == 1u8` is true on every Darwin target. Each function below that calls
+// `DocumentsSys` writes that test itself, with the literal: the compiler refuses a macOS-only
+// foreign symbol that is reachable in a function body on another target, it decides that per
+// function (not per call graph), and it only folds the literal form (a named constant is not
+// folded). With it, Linux, Windows and Wasm builds reference no Objective-C symbol.
+
+priv fn sel(name: str) -> Option<Sel> needs { DocumentsSys } {
+    if std.os.target_os() == 1u8 {
+        provide { std.mem.Arena } {
+            try { .Some(DocumentsSys.sel_register(std.ffi.CStr.from_str(name)?)) } catch { std.Malformed { .. } => .None }
+        }
+    } else {
+        .None
     }
 }
 
 priv fn host_class() -> Option<Class> needs { DocumentsSys } {
-    provide { std.mem.Arena } {
-        DocumentsSys.get_class(std.ffi.CStr.from_str(HOST_DELEGATE) catch { _ => std.ffi.cstr_static("") })
+    if std.os.target_os() == 1u8 {
+        provide { std.mem.Arena } {
+            try { DocumentsSys.get_class(std.ffi.CStr.from_str(HOST_DELEGATE)?) } catch { std.Malformed { .. } => .None }
+        }
+    } else {
+        .None
     }
+}
+
+priv fn on_main() -> bool needs { DocumentsSys } {
+    if std.os.target_os() == 1u8 { DocumentsSys.on_main() != 0i32 } else { false }
 }
 
 /// The queue of pending `NSString` paths, or `None` before `install`.
 priv fn queue() -> Option<Obj> needs { DocumentsSys } {
     let .Some(cls) = host_class() else { return .None }
-    DocumentsSys.get_assoc(cls, sel(QUEUE_KEY))
+    let .Some(key) = sel(QUEUE_KEY) else { return .None }
+    if std.os.target_os() == 1u8 { DocumentsSys.get_assoc(cls, key) } else { .None }
 }
 
 /// `-[UiAppDelegate application:openURLs:]`: queues each file URL's path and wakes the `ui` loop.
@@ -142,84 +156,87 @@ priv fn queue() -> Option<Obj> needs { DocumentsSys } {
 pub fn open_urls_imp(this: std.ffi.Ptr<u8>, cmd: Sel, app: Option<Obj>, urls: Option<Obj>) needs { DocumentsSys } {
     let .Some(list) = urls else { return }
     let .Some(q) = queue() else { return }
-    let n = DocumentsSys.count(list)
-    let queued = false
-    for i in 0..n {
-        if DocumentsSys.at(list, i) is .Some(url) {
-            if DocumentsSys.is_file_url(url) {
-                if DocumentsSys.path(url) is .Some(p) {
-                    DocumentsSys.add(q, p)
-                    queued = true
+    if std.os.target_os() == 1u8 {
+        let n = DocumentsSys.count(list)
+        let queued = false
+        for i in 0..n {
+            if DocumentsSys.at(list, i) is .Some(url) {
+                if DocumentsSys.is_file_url(url) {
+                    if DocumentsSys.path(url) is .Some(p) {
+                        DocumentsSys.add(q, p)
+                        queued = true
+                    }
                 }
             }
         }
+        if queued { wake(app) }
     }
-    if queued { wake(app) }
 }
 
-/// Posts the host's wake sentinel so a blocked `Runner.next` / `WindowHost.wait` returns now.
+/// Posts the host's wake sentinel (an application-defined `NSEvent`, as `post_wakeup_event` in
+/// `shell_mac.m` does) so a blocked `Runner.next` / `WindowHost.wait` returns now. Apple events
+/// are handled inside AppKit's event fetch and would not end the wait by themselves.
 priv fn wake(app: Option<Obj>) needs { DocumentsSys } {
     let .Some(target) = app else { return }
-    let ev = DocumentsSys.other_event(DocumentsSys.event_cls(), EVENT_APPLICATION_DEFINED, move Point { x: 0.0f64, y: 0.0f64 }, 0u64, 0.0, 0i64, .None, 0i16, 0i64, 0i64)
-    if ev is .Some(e) { DocumentsSys.post_event(target, e, false) }
-}
-
-priv fn install_darwin() -> Installed needs { DocumentsSys } {
-    if DocumentsSys.on_main() == 0i32 { return .OffMainThread }
-    let .Some(cls) = host_class() else { return .NoHost }
-    let key = sel(QUEUE_KEY)
-    if DocumentsSys.get_assoc(cls, key) is .Some(_) { return .Ready }
-    let open_urls = sel(OPEN_URLS)
-    if DocumentsSys.instance_method(cls, open_urls) != 0u64 { return .HostHandles }
-    let imp = DocumentsSys.open_urls_cb()
-    if imp.is_null() { return .Failed }
-    let .Some(arr) = DocumentsSys.new_array(DocumentsSys.array_cls()) else { return .Failed }
-    // The class keeps the queue (retained by the association); drop the `+1` from `new`.
-    DocumentsSys.set_assoc(cls, key, arr, ASSOC_RETAIN)
-    DocumentsSys.release(arr)
-    if DocumentsSys.get_assoc(cls, key) is .None { return .Failed }
-    let added = provide { std.mem.Arena } {
-        DocumentsSys.add_method(cls, open_urls, imp, std.ffi.CStr.from_str(OPEN_URLS_TYPES) catch { _ => std.ffi.cstr_static("") })
+    if std.os.target_os() == 1u8 {
+        let ev = DocumentsSys.other_event(DocumentsSys.event_cls(), EVENT_APPLICATION_DEFINED, move Point { x: 0.0f64, y: 0.0f64 }, 0u64, 0.0, 0i64, .None, 0i16, 0i64, 0i64)
+        if ev is .Some(e) { DocumentsSys.post_event(target, e, false) }
     }
-    if added != 0u8 { .Ready } else { .Failed }
 }
 
-priv fn take_darwin() -> Vec<str> needs { DocumentsSys } {
+priv fn install_live() -> Installed needs { DocumentsSys } {
+    if std.os.target_os() == 1u8 {
+        if DocumentsSys.on_main() == 0i32 { return .OffMainThread }
+        let .Some(cls) = host_class() else { return .NoHost }
+        let .Some(key) = sel(QUEUE_KEY) else { return .Failed }
+        if DocumentsSys.get_assoc(cls, key) is .Some(_) { return .Ready }
+        let .Some(open_urls) = sel(OPEN_URLS) else { return .Failed }
+        if DocumentsSys.instance_method(cls, open_urls) != 0u64 { return .HostHandles }
+        let imp = DocumentsSys.open_urls_cb()
+        if imp.is_null() { return .Failed }
+        let .Some(arr) = DocumentsSys.new_array(DocumentsSys.array_cls()) else { return .Failed }
+        // The class keeps the queue (retained by the association); drop the `+1` from `new`.
+        DocumentsSys.set_assoc(cls, key, arr, ASSOC_RETAIN)
+        DocumentsSys.release(arr)
+        if DocumentsSys.get_assoc(cls, key) is .None { return .Failed }
+        let added = DocumentsSys.add_method(cls, open_urls, imp, std.ffi.cstr_static("v@:@@"))
+        if added != 0u8 { .Ready } else { .Failed }
+    } else {
+        .Unsupported
+    }
+}
+
+priv fn pending_live() -> u64 needs { DocumentsSys } {
+    if !on_main() { return 0u64 }
+    let .Some(q) = queue() else { return 0u64 }
+    if std.os.target_os() == 1u8 { DocumentsSys.count(q) } else { 0u64 }
+}
+
+priv fn take_live() -> Vec<str> needs { DocumentsSys } {
     let out: Vec<str> = []
-    if DocumentsSys.on_main() == 0i32 { return out }
+    if !on_main() { return out }
     let .Some(q) = queue() else { return out }
-    // `UTF8String` may autorelease its buffer; the paths are copied out before the pool pops.
-    let pool = DocumentsSys.pool_push()
-    let n = DocumentsSys.count(q)
-    for i in 0..n {
-        if DocumentsSys.at(q, i) is .Some(text) {
-            if DocumentsSys.utf8(text) is .Some(c) {
-                let p: str = c.to_str() ?? ""
-                if !p.is_empty() { out.push(p) }
+    if std.os.target_os() == 1u8 {
+        // `UTF8String` may autorelease its buffer; the paths are copied out before the pool pops.
+        let pool = DocumentsSys.pool_push()
+        let n = DocumentsSys.count(q)
+        for i in 0..n {
+            if DocumentsSys.at(q, i) is .Some(text) {
+                if DocumentsSys.utf8(text) is .Some(c) {
+                    let p: str = c.to_str() ?? ""
+                    if !p.is_empty() { out.push(p) }
+                }
             }
         }
+        DocumentsSys.clear(q)
+        if pool is .Some(tok) { DocumentsSys.pool_pop(tok) }
     }
-    DocumentsSys.clear(q)
-    if pool is .Some(tok) { DocumentsSys.pool_pop(tok) }
     out
 }
 
 /// The macOS implementation; off macOS every call is a no-op (`Installed.Unsupported`, no paths).
 pub layer Host.Live: Host needs { DocumentsSys } {
-    fn install() -> Installed {
-        if std.os.target_os() != OS_DARWIN { return .Unsupported }
-        install_darwin()
-    }
-    fn pending() -> u64 {
-        if std.os.target_os() != OS_DARWIN { return 0u64 }
-        if DocumentsSys.on_main() == 0i32 { return 0u64 }
-        match queue() {
-            .Some(q) => DocumentsSys.count(q)
-            .None => 0u64
-        }
-    }
-    fn take() -> Vec<str> {
-        if std.os.target_os() != OS_DARWIN { return [] }
-        take_darwin()
-    }
+    fn install() -> Installed { install_live() }
+    fn pending() -> u64 { pending_live() }
+    fn take() -> Vec<str> { take_live() }
 }
