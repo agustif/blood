@@ -139,7 +139,9 @@ priv fn coalesce_entry_rewalk(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: bloo
     front.entry[e0].states.append_copy(start_states)
     front.reached[e0] = true
     front.dirty[e0] = true
-    plan_solve_slot_entries(ctx, p, PlanSuccs { off: succ_off, ids: succ_ids }, mut front, mut memo, mut occ, mut w, mut out)?
+    let (rpo_order, rpo_rank) = plan_build_rpo(succ_off, succ_ids, nb, e0)?
+    let succs = PlanSuccs { off: succ_off, ids: succ_ids, order: rpo_order, rank: rpo_rank }
+    plan_solve_slot_entries(ctx, p, succs, mut front, mut memo, mut occ, mut w, mut out)?
     w.rewalk && w.coalesce.len() > 0 && w.coalesce[0] is .Blocked
 }
 
@@ -1029,4 +1031,118 @@ test "slots coalesce: plan_s2_coalesce_allowed fails closed and vetoes exit-live
     let slive_raise: Vec<u64> = [0]
     s2_mark_exit_live(.Raise { row: blood.Ordinal.of(0), value: blood.Ordinal.of(0), trace: .New }, exit_bits, 1, 0, mut slive_raise)
     assert slive_raise[0] == 1
+}
+
+test "plan_build_rpo orders reverse-indexed diamond with back-edge and guards reachable edges" {
+    // 5 blocks: 0 is unreachable (with an out-of-bounds edge 99), entry 4 -> (3, 2),
+    // 3 -> 1, 2 -> 1, 1 -> (4, 1) (back-edge to header + self-loop).
+    let off: Vec<u32> = [0, 1, 3, 4, 5, 7]
+    let ids: Vec<u32> = [99, 4, 1, 1, 1, 3, 2]
+    let (order, rank) = plan_build_rpo(off, ids, 5, 4)?
+    assert order == [4u32, 3, 2, 1]
+    assert rank[0] == std.u32.MAX
+    for ri in 0..order.len() { assert rank[order[ri].to_u64()] == ri.to_u32() }
+
+    // Sequential loops (0 -> (body 1, exit 2), 1 -> 0, 2 -> (body 3, exit 4), 3 -> 2) stay
+    // contiguous so each loop body precedes its exit.
+    let (seq_ord, _) = plan_build_rpo([0u32, 2, 3, 5, 6, 6], [1u32, 2, 0, 3, 4, 2], 5, 0)?
+    assert seq_ord == [0u32, 1, 2, 3, 4]
+
+    // Reachable out-of-bounds edge and out-of-bounds entry both fail.
+    assert (try plan_build_rpo(off, ids, 5, 0)) is .Err
+    assert (try plan_build_rpo(off, ids, 5, 5)) is .Err
+    assert (try plan_build_rpo([0u32], [], 1, 0)) is .Err
+
+    // plan_join keeps empty-hole fast path exact when only `mixed` is populated on either side.
+    let pool = PlanHolePool {}
+    let a = PlanOcc { states: [.Init, .Uninit, .Maybe], mixed: [true, false, false] }
+    let b = PlanOcc { states: [.Init, .Init, .Uninit] }
+    assert plan_join(mut a, b, mut pool)?
+    assert a.states[0] is .Init && a.states[1] is .Maybe && a.states[2] is .Maybe
+    assert plan_mixed(a, 0) && !plan_mixed(a, 1) && !plan_mixed(a, 2)
+    assert !plan_join(mut a, b, mut pool)?
+    let c = PlanOcc { states: [.Init, .Maybe, .Maybe], mixed: [false, true] }
+    assert plan_join(mut a, c, mut pool)?
+    assert plan_mixed(a, 0) && plan_mixed(a, 1) && !plan_mixed(a, 2)
+    assert !plan_join(mut a, c, mut pool)?
+}
+
+test "plan_solve_slot_entries propagates across reverse-indexed CFG, dup edges, and back-edges" {
+    // 4 blocks: 0 unreachable, entry 3 -> (2, 2) dup edge, 2 -> 1 with drop on slot 0 in 1,
+    // 1 -> 2 back-edge so slot 0 widens Init -> Maybe at block 2 and 1 while staying Init at 3.
+    let m = compiler.empty_module()
+    m.types = [.Str]
+    let g = blood.cfg.Cfg {
+        types: blood.Types { nodes: [.Str] },
+        entry: blood.Ordinal.of(3),
+    }
+    let b0 = blood.cfg.Block { ops: [], term: .Unreachable, loop_head: .None }
+    let b1 = blood.cfg.Block {
+        ops: [], term: .Goto { to: blood.Ordinal.of(2) }, loop_head: .None,
+    }
+    let b2 = blood.cfg.Block {
+        ops: [], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None,
+    }
+    let b3 = blood.cfg.Block {
+        ops: [], term: .Goto { to: blood.Ordinal.of(2) }, loop_head: .None,
+    }
+    blood.Column.append(mut g.blocks, b0)
+    blood.Column.append(mut g.blocks, b1)
+    blood.Column.append(mut g.blocks, b2)
+    blood.Column.append(mut g.blocks, b3)
+    let env = blood.cfg.WriteEnv {
+        module: m,
+        header: compiler.BirFunction {
+            def: 0, always_inline: false, budget: .None, overflow: .None,
+            params: [], return_type: 0,
+            slots: [compiler.BirSlot {
+                id: 0, name: "s", ty: 0, kind: .ParamValue, ownership: .Ordinary,
+            }],
+            reg_types: [], blocks: [], uses_arena: false, fails: .None,
+            wired: [], needs: [], call_caps: [],
+        },
+        types: [0],
+    }
+    let drop0 = blood.cfg.Drop {
+        slot: 0, steps: [], at: .BeforeTerm(blood.Ordinal.of(1)), kind: .Value,
+    }
+    let acts = PlanActs { drops: [drop0], restores: [], unknown: [] }
+    let index = plan_build_drop_index(4, 0, acts.drops)
+    let (touch_off, touches, _defs) = own_build_op_touches(g)
+    // Duplicate edge 3 -> (2, 2) exercises copy-then-join on the same target; 2 -> 1 exercises
+    // last-successor swap into an unreached block; 1 -> 2 exercises the RPO back-edge.
+    let succ_off: Vec<u32> = [0, 0, 1, 2, 4]
+    let succ_ids: Vec<u32> = [2, 1, 2, 2]
+    let (rpo_order, rpo_rank) = plan_build_rpo(succ_off, succ_ids, 4, 3)?
+    let ctx = PlanSlotCtx { g, env, acts, index, touch_off, touches }
+    let p = blood.cfg.Plan { slot_steps: blood.cfg.SlotPlan { ops: [], actions: [], drops: [] } }
+    let memo = compiler.abi_memo(env.module)
+    let w = PlanWalk {
+        slot_tys: [0], lending: [false], zero: [false], touched: [], coalesce: [.Untested],
+    }
+    let out = PlanOut { steps: [], drops: [], keep: [], stores: [], maybe: [] }
+    let occ = PlanOcc { states: [.Uninit] }
+    let front = PlanFrontier {
+        entry: Vec.filled(4, PlanOcc { states: [] }),
+        reached: Vec.filled(4, false),
+        dirty: Vec.filled(4, false),
+    }
+    front.entry[3].states = [.Init]
+    front.reached[3] = true
+    front.dirty[3] = true
+    let succs = PlanSuccs { off: succ_off, ids: succ_ids, order: rpo_order, rank: rpo_rank }
+    plan_solve_slot_entries(ctx, p, succs, mut front, mut memo, mut occ, mut w, mut out)?
+    assert !front.reached[0] && front.reached[1] && front.reached[2] && front.reached[3]
+    assert front.entry[3].states[0] is .Init
+    assert front.entry[2].states[0] is .Maybe
+    assert front.entry[1].states[0] is .Maybe
+    // Back-edge widening transitions the coalesced candidate Active -> Blocked with no held drop.
+    assert w.rewalk && w.coalesce[0] is .Blocked && w.held.len() == 0
+    w.rewalk = false
+    // Replay moves reached entry states into p.boundary.entry and marks the Maybe owning slot.
+    let _ = plan_replay_slots(ctx, [.Init], mut front, mut memo, mut occ, mut w, mut p)?
+    assert p.boundary.entry.len() == 4
+    assert p.boundary.entry[0][0] is .Init && p.boundary.entry[3][0] is .Init
+    assert p.boundary.entry[2][0] is .Maybe && p.boundary.entry[1][0] is .Maybe
+    assert front.entry[2].states.len() == 0 && w.zero[0]
 }
