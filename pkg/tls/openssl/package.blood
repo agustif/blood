@@ -2,9 +2,7 @@
 /// providing `tls.openssl.Live` for `tls.Tls` over a minimal C11 memory-BIO shim (`tls_shim.c`).
 ///
 /// Capabilities:
-/// - `.Fs` is declared solely to satisfy `Dep { name: "tls", caps: [.Fs] }` (which `tls` requires
-///   for `TrustStore.system()`). `tls.openssl` never requests `std.sys.Fs` and never reads
-///   `openssl.cnf` or default CA files.
+/// - `tls.openssl` never requests `std.sys.Fs` and never reads `openssl.cnf` or default CA files.
 /// - `.Random` reflects OpenSSL's own OS-seeded DRBG. `Live` does not require `std.sys.Random` in
 ///   `needs`, ignores `open_client`'s `seed`, and does not obey a mocked `std.sys.Random`.
 ///
@@ -12,14 +10,14 @@
 /// Linux. Native code executes with full host process privileges; Blood does not sandbox foreign
 /// libraries. Blood code in this package uses zero `std.Unsafe` and restricts `ffi.symbols` to the
 /// exact 12 `blood_tls_*` entry points. Consumers must opt in explicitly with
-/// `Dep { name: "tls.openssl", allow_ffi: true, caps: [.Fs, .Random] }` and wire
+/// `Dep { name: "tls.openssl", allow_ffi: true, caps: [.Random] }` and wire
 /// `provide { tls.openssl.Sys, tls.openssl.Live }` at an authorized root.
 Package {
     name: "tls.openssl"
     src: "."
-    caps: [.Fs, .Random]
+    caps: [.Random]
     test_caps: [.Scheduler]
-    deps: [Dep { name: "tls", caps: [.Fs] }]
+    deps: [Dep { name: "tls", caps: [] }]
     ffi: Ffi {
         symbols: [
             "blood_tls_ctx_new",

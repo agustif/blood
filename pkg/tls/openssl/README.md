@@ -21,10 +21,10 @@ silently falls back to `tls.Unaudited` or plaintext.
 ```blood
 Package {
     name: "my_app"
-    caps: [.Fs, .Random]
+    caps: [.Random]
     deps: [
-        Dep { name: "tls", caps: [.Fs] },
-        Dep { name: "tls.openssl", allow_ffi: true, caps: [.Fs, .Random] },
+        Dep { name: "tls", caps: [] },
+        Dep { name: "tls.openssl", allow_ffi: true, caps: [.Random] },
     ]
 }
 ```
@@ -43,9 +43,8 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
   `blood_tls_*` symbols with no wildcards, and holds opaque `@repr(transparent)` native handles
   solely inside `Live`'s mutex-guarded `std.SlotMap` (which owns slot generations, lease exclusion,
   deferred close, and context teardown).
-- **`caps: [.Fs, .Random]`:** `.Fs` is forwarded solely to satisfy
-  `Dep { name: "tls", caps: [.Fs] }` (used by `TrustStore.system()`); `tls.openssl` never requests
-  `std.sys.Fs` and never reads `openssl.cnf` or default CA files. `.Random` declares OpenSSL's
+- **`caps: [.Random]`:** `tls.openssl` never requests `std.sys.Fs` and never reads
+  `openssl.cnf` or default CA files (`pkg/tls` is `caps: []`). `.Random` declares OpenSSL's
   OS-seeded DRBG.
 
 ## Behavior and limits

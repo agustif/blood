@@ -109,7 +109,7 @@ A package you fetch gets nothing until you grant it:
 
 - **Direct dependency:** `Dep { caps: [...] }` is all it gets. Its own manifest can only ask for less.
 - **Dependency of a dependency:** if it asks for access, the root manifest needs a `Grant` that names the
-  chain, such as `Grant { via: ["http", "tls"], caps: [.Fs] }`. Only the root's grants count. A new chain or a wider
+  chain, like `Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }`. Only the root's grants count. A new chain or a wider
   request needs a new grant.
 - **C code:** `allow_ffi: true` on the `Dep` or `Grant`. This runs **trusted native code** with all of
   your program's rights. It isn't a sandbox. `ffi.symbols` lists what the package links, so read it first.
