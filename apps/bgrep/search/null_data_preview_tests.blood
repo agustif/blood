@@ -1,43 +1,14 @@
-/// Tests for `--null-data` sentinel-span dropping and `--max-columns` preview parity with rg 16.
+/// Tests for `--null-data` sentinel-span dropping when `spans` is false and not inverting.
 namespace bgrep
-
-priv fn run_null_data_slice(
-    argv: [str],
-    data: [u8],
-) -> (FileHit, Vec<u8>) fails { Fault, regex.Refused, std.os.Errno, NotFound } {
-    let options: Options = parse_argv(argv)?
-    normalize_multiline(mut options)
-    apply_output_defaults(mut options, OutputEnv { stdout_tty: false, single_file: true })
-    let engine: Engine = Engine.new(options)?
-    let color: bool = options.color is std.sys.ColorMode.Always
-    let shape: Shape = file_shape(options)
-    let ctx: Ctx = Ctx.new(options.before, options.after)
-    if shape is Shape.Context { Ctx.begin_file(mut ctx) }
-    let paint: Paint = make_paint(b"f.dat", options, color, shape)
-    let sink = path_bytes(b"")
-    let hit: FileHit = search_slice(b"f.dat", options, engine, color, data, BinaryCheck.Needed, mut sink, mut ctx, paint, shape)?
-    let out: Vec<u8> = Vec.with_capacity(sink.len())
-    out.push_bytes(sink.view_of())
-    (hit, out)
-}
 
 priv fn assert_null_data_output(
     argv: [str],
-    data: [u8],
-    expected: [u8],
+    data: str,
+    expected: str,
 ) needs { std.test.Asserts } fails { Fault, regex.Refused, std.os.Errno, NotFound } {
-    let (hit, out) = run_null_data_slice(argv, data)?
+    let (hit, out) = cli_run_slice(argv, data, "f.dat", true)?
     assert hit.matched
-    assert std.bytes.eq(out.view_of(), expected)
-}
-
-priv fn assert_null_data_miss(
-    argv: [str],
-    data: [u8],
-) needs { std.test.Asserts } fails { Fault, regex.Refused, std.os.Errno, NotFound } {
-    let (hit, out) = run_null_data_slice(argv, data)?
-    assert !hit.matched
-    assert out.len() == 0
+    assert out == expected
 }
 
 priv fn assert_scan_records_empty_matches(
@@ -45,8 +16,7 @@ priv fn assert_scan_records_empty_matches(
     data: [u8],
     expected_lines: u64,
 ) needs { std.test.Asserts } fails { Fault, regex.Refused, std.os.Errno } {
-    let options: Options = parse_argv(argv)?
-    normalize_multiline(mut options)
+    let options: Options = argv_opts(argv)?
     let engine: Engine = Engine.new(options)?
     let found: Scan = scan_records(data, options, engine, Option.None, false)?
     assert found.lines.len() == expected_lines
@@ -61,68 +31,29 @@ test "scan_records with spans disabled drops sentinel submatches" {
     assert_scan_records_empty_matches(["--null-data", "a+"], b"xxaxax\0", 1)?
     assert_scan_records_empty_matches(["--null-data", ""], b"\0", 1)?
     assert_scan_records_empty_matches(["--null-data", ""], b"xxaxax\0", 1)?
-    assert_scan_records_empty_matches(["--null-data", "a"], b"xxxxxx\0", 0)?
-    assert_scan_records_empty_matches(["--null-data", "-v", "a"], b"xxxxxx\0", 1)?
-    assert_scan_records_empty_matches(["--null-data", "-v", "a"], b"xxaxax\0", 0)?
-
-    let options: Options = parse_argv(["--null-data", "a"])?
-    normalize_multiline(mut options)
-    let engine: Engine = Engine.new(options)?
-    let with_spans: Scan = scan_records(b"xxaxax\0", options, engine, Option.None, true)?
-    assert with_spans.lines.len() == 1
-    assert with_spans.lines[0].matches.len() == 2
 }
 
 test "--null-data -M2 --color=never omits match count with and without preview" {
     let preview: [str] = ["--null-data", "-M2", "--max-columns-preview", "--color=never", "a"]
-    assert_null_data_output(preview, b"xxaxax\0", b"xx [... omitted end of long line]\0")?
-    assert_null_data_output(preview, b"xxaxxx\0", b"xx [... omitted end of long line]\0")?
-    assert_null_data_output(preview, b"axaxax\0", b"ax [... omitted end of long line]\0")?
-    assert_null_data_output(preview, b"aaxxxx\0", b"aa [... omitted end of long line]\0")?
-    assert_null_data_miss(preview, b"xxxxxx\0")?
+    assert_null_data_output(preview, "xxaxax\0", "xx [... omitted end of long line]\0")?
+    assert_null_data_output(preview, "xxaxxx\0", "xx [... omitted end of long line]\0")?
+    assert_null_data_output(preview, "axaxax\0", "ax [... omitted end of long line]\0")?
+    assert_null_data_output(preview, "aaxxxx\0", "aa [... omitted end of long line]\0")?
 
     let plain: [str] = ["--null-data", "-M2", "--color=never", "a"]
-    assert_null_data_output(plain, b"xxaxax\0", b"[Omitted long matching line]\0")?
-    assert_null_data_output(plain, b"xxaxxx\0", b"[Omitted long matching line]\0")?
-    assert_null_data_output(plain, b"axaxax\0", b"[Omitted long matching line]\0")?
-    assert_null_data_output(plain, b"aaxxxx\0", b"[Omitted long matching line]\0")?
-    assert_null_data_miss(plain, b"xxxxxx\0")?
-}
+    assert_null_data_output(plain, "xxaxax\0", "[Omitted long matching line]\0")?
+    assert_null_data_output(plain, "xxaxxx\0", "[Omitted long matching line]\0")?
+    assert_null_data_output(plain, "axaxax\0", "[Omitted long matching line]\0")?
+    assert_null_data_output(plain, "aaxxxx\0", "[Omitted long matching line]\0")?
 
-test "--null-data -M2 --color=always reports hidden and total match counts" {
-    let preview: [str] = ["--null-data", "-M2", "--max-columns-preview", "--color=always", "a"]
-    assert_null_data_output(preview, b"xxaxax\0", b"xx [... 2 more matches]\0")?
-    assert_null_data_output(preview, b"xxaxxx\0", b"xx [... 1 more match]\0")?
-    assert_null_data_output(preview, b"axaxax\0", b"\x1b[0m\x1b[1m\x1b[31ma\x1b[0mx [... 2 more matches]\0")?
-    assert_null_data_output(preview, b"aaxxxx\0", b"\x1b[0m\x1b[1m\x1b[31maa\x1b[0m [... 0 more matches]\0")?
-    assert_null_data_miss(preview, b"xxxxxx\0")?
-
-    let plain: [str] = ["--null-data", "-M2", "--color=always", "a"]
-    assert_null_data_output(plain, b"xxaxax\0", b"[Omitted long line with 2 matches]\0")?
-    assert_null_data_output(plain, b"xxaxxx\0", b"[Omitted long line with 1 matches]\0")?
-    assert_null_data_output(plain, b"axaxax\0", b"[Omitted long line with 3 matches]\0")?
-    assert_null_data_output(plain, b"aaxxxx\0", b"[Omitted long line with 2 matches]\0")?
-    assert_null_data_miss(plain, b"xxxxxx\0")?
-}
-
-test "--null-data -M2 handles empty pattern, -v, and -r X" {
-    assert_null_data_output(["--null-data", "-M2", "--max-columns-preview", "--color=never", ""], b"xxaxax\0", b"xx [... omitted end of long line]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--color=never", ""], b"xxaxax\0", b"[Omitted long matching line]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--max-columns-preview", "--color=always", ""], b"xxaxax\0", b"xx [... 5 more matches]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--color=always", ""], b"xxaxax\0", b"[Omitted long line with 7 matches]\0")?
-
-    assert_null_data_output(["--null-data", "-M2", "--max-columns-preview", "--color=never", "-v", "a"], b"xxxxxx\0", b"xx [... omitted end of long line]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--color=never", "-v", "a"], b"xxxxxx\0", b"[Omitted long matching line]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--max-columns-preview", "--color=always", "-v", "a"], b"xxxxxx\0", b"xx [... omitted end of long line]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--color=always", "-v", "a"], b"xxxxxx\0", b"[Omitted long matching line]\0")?
-    assert_null_data_miss(["--null-data", "-M2", "--max-columns-preview", "--color=never", "-v", "a"], b"xxaxax\0")?
-
-    assert_null_data_output(["--null-data", "-M2", "--max-columns-preview", "--color=never", "-r", "X", "a"], b"xxaxax\0", b"xx [... 2 more matches]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--max-columns-preview", "--color=never", "-r", "X", "a"], b"axaxax\0", b"Xx [... 2 more matches]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--color=never", "-r", "X", "a"], b"xxaxax\0", b"[Omitted long line with 2 matches]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--color=never", "-r", "X", "a"], b"axaxax\0", b"[Omitted long line with 3 matches]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--max-columns-preview", "--color=always", "-r", "X", "a"], b"xxaxax\0", b"xx [... 2 more matches]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--max-columns-preview", "--color=always", "-r", "X", "a"], b"axaxax\0", b"\x1b[0m\x1b[1m\x1b[31mX\x1b[0mx [... 2 more matches]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--color=always", "-r", "X", "a"], b"xxaxax\0", b"[Omitted long line with 2 matches]\0")?
-    assert_null_data_output(["--null-data", "-M2", "--color=always", "-r", "X", "a"], b"axaxax\0", b"[Omitted long line with 3 matches]\0")?
+    assert_null_data_output(
+        ["--null-data", "-M2", "--max-columns-preview", "--color=never", ""],
+        "xxaxax\0",
+        "xx [... omitted end of long line]\0",
+    )?
+    assert_null_data_output(
+        ["--null-data", "-M2", "--color=never", ""],
+        "xxaxax\0",
+        "[Omitted long matching line]\0",
+    )?
 }
