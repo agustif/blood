@@ -498,7 +498,6 @@ priv fn line_starts_upper_bound(starts: [u64], from: u64, target: u64) -> u64 {
 
 /// Updates `idx` in place after replacing `old_text[lo..end_off]` with `rep_len` bytes to form
 /// `new_text`, re-scanning only the edited span plus a preceding `\r` if present.
-@overflow(wrap)
 priv fn splice_line_index(mut idx: LineIndex, new_text: str, lo: u64, end_off: u64, rep_len: u64) {
     let scan_lo: u64 = if lo > 0u64 && new_text.byte(lo - 1u64) == LSP_CR { lo - 1u64 } else { lo }
     let total: u64 = idx.line_starts.len()
@@ -518,73 +517,31 @@ priv fn splice_line_index(mut idx: LineIndex, new_text: str, lo: u64, end_off: u
     push_line_starts(new_text, scan_lo, lo + rep_len, mut new_starts)
     let old_count: u64 = keep_hi - keep_lo
     let new_count: u64 = new_starts.len()
-    let old_len: u64 = end_off - lo
+    let shift: u64 = rep_len.wrapping_sub(end_off - lo)
     let tail_count: u64 = total - keep_hi
-    if new_count == old_count {
-        if new_count == 0u64 && rep_len == old_len {
-            idx.text_len = new_text.len()
-            return
-        }
-        let s: [u64] = idx.line_starts.slice_mut(keep_lo, total)
-        for i in 0u64..new_count {
-            s[i] = new_starts[i]
-        }
-        if rep_len > old_len {
-            let add: u64 = rep_len - old_len
-            for i in 0u64..tail_count {
-                let at: u64 = old_count + i
-                s[at] = s[at] + add
-            }
-        } else if rep_len < old_len {
-            let sub: u64 = old_len - rep_len
-            for i in 0u64..tail_count {
-                let at: u64 = old_count + i
-                s[at] = s[at] - sub
-            }
-        }
-    } else if new_count < old_count {
-        {
-            let s: [u64] = idx.line_starts.slice_mut(keep_lo, total)
-            for i in 0u64..new_count {
-                s[i] = new_starts[i]
-            }
-            if rep_len >= old_len {
-                let add: u64 = rep_len - old_len
-                for i in 0u64..tail_count {
-                    s[new_count + i] = s[old_count + i] + add
-                }
-            } else {
-                let sub: u64 = old_len - rep_len
-                for i in 0u64..tail_count {
-                    s[new_count + i] = s[old_count + i] - sub
-                }
-            }
-        }
-        idx.line_starts.truncate(total - (old_count - new_count))
-    } else {
+    let tail_dst: u64 = keep_lo + new_count
+    let new_total: u64 = tail_dst + tail_count
+    if new_count < old_count {
+        idx.line_starts.copy_within(tail_dst, keep_hi, tail_count)
+        idx.line_starts.truncate(new_total)
+    } else if new_count > old_count {
         let grow: u64 = new_count - old_count
         idx.line_starts.reserve(grow)
         for _ in 0u64..grow {
             idx.line_starts.push(0u64)
         }
-        let s: [u64] = idx.line_starts.slice_mut(keep_lo, total + grow)
-        if rep_len >= old_len {
-            let add: u64 = rep_len - old_len
-            let rem: u64 = tail_count
-            while rem > 0u64 {
-                rem -= 1u64
-                s[new_count + rem] = s[old_count + rem] + add
-            }
-        } else {
-            let sub: u64 = old_len - rep_len
-            let rem: u64 = tail_count
-            while rem > 0u64 {
-                rem -= 1u64
-                s[new_count + rem] = s[old_count + rem] - sub
-            }
-        }
+        idx.line_starts.copy_within(tail_dst, keep_hi, tail_count)
+    }
+    if new_count > 0u64 || shift != 0u64 {
+        let s: [u64] = idx.line_starts.slice_mut(keep_lo, new_total)
         for i in 0u64..new_count {
             s[i] = new_starts[i]
+        }
+        if shift != 0u64 {
+            let tail_end: u64 = s.len()
+            for i in new_count..tail_end {
+                s[i] = s[i].wrapping_add(shift)
+            }
         }
     }
     idx.text_len = new_text.len()

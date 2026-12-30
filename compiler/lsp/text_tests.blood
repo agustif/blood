@@ -112,21 +112,11 @@ priv fn build_cr_boundary_text(cr_offset: u64, suffix: str) -> str {
     std.text.Builder.finish(move out)
 }
 
-@overflow(wrap)
-priv fn advance_seed(mut state: u64) -> u64 {
-    let x: u64 = state
-    x = x ^ (x << 13u64)
-    x = x ^ (x >> 7u64)
-    x = x ^ (x << 17u64)
-    state = x
-    x
-}
-
-priv fn sample_fragment(mut state: u64, max_tokens: u64) -> str {
-    let count: u64 = advance_seed(mut state) % (max_tokens + 1u64)
+priv fn sample_fragment(mut rng: std.rand.Rng, max_tokens: u64) -> str {
+    let count: u64 = rng.below(max_tokens + 1u64)
     let out = std.text.Builder.with_capacity(count * 4u64)
     for _ in 0u64..count {
-        let pick: u64 = advance_seed(mut state) % 12u64
+        let pick: u64 = rng.below(12u64)
         if pick < 4u64 {
             out.push_str("x")
         } else if pick == 4u64 {
@@ -387,27 +377,27 @@ test "OpenDocs.apply_changes handles mixed full and ranged batches" {
 }
 
 test "seeded LineIndex.build, splice, and OpenDocs.apply_changes match scalar oracle" {
-    let seed: u64 = 0x9e37_79b9_7f4a_7c15u64
+    let rng = std.rand.seeded(0x9e37_79b9_7f4a_7c15u64)
     for _ in 0u64..80u64 {
-        let sample: str = sample_fragment(mut seed, 90u64)
+        let sample: str = sample_fragment(mut rng, 90u64)
         assert_build_matches_oracle(sample)
     }
 
     // Seeded raw-offset splices (including offsets between CR and LF).
-    let raw_text: str = sample_fragment(mut seed, 60u64)
+    let raw_text: str = sample_fragment(mut rng, 60u64)
     let raw_idx: LineIndex = LineIndex.build(raw_text)
     for _ in 0u64..150u64 {
         let n: u64 = raw_text.len()
-        let a: u64 = raw_text.floor_char_boundary(advance_seed(mut seed) % (n + 1u64))
-        let b: u64 = raw_text.floor_char_boundary(advance_seed(mut seed) % (n + 1u64))
+        let a: u64 = raw_text.floor_char_boundary(rng.below(n + 1u64))
+        let b: u64 = raw_text.floor_char_boundary(rng.below(n + 1u64))
         let lo: u64 = if a <= b { a } else { b }
         let hi: u64 = if a <= b { b } else { a }
-        let rep: str = sample_fragment(mut seed, 16u64)
+        let rep: str = sample_fragment(mut rng, 16u64)
         let next_text: str = apply_ranged_change(raw_text, lo, hi, rep)
         splice_line_index(mut raw_idx, next_text, lo, hi, rep.len())
         assert_index_matches_oracle(raw_idx, next_text)
         raw_text = if next_text.len() > 600u64 {
-            let fresh: str = sample_fragment(mut seed, 40u64)
+            let fresh: str = sample_fragment(mut rng, 40u64)
             raw_idx = LineIndex.build(fresh)
             move fresh
         } else {
@@ -418,23 +408,23 @@ test "seeded LineIndex.build, splice, and OpenDocs.apply_changes match scalar or
     // Seeded OpenDocs.apply_changes batches across UTF-16 and UTF-8.
     let uri: str = "file:///w/seeded.blood"
     let docs = OpenDocs.new()
-    let oracle: str = sample_fragment(mut seed, 50u64)
+    let oracle: str = sample_fragment(mut rng, 50u64)
     docs.open(uri.clone(), "blood", 0i64, oracle.clone())
     for step in 1u64..120u64 {
-        let enc: PositionEncoding = if (advance_seed(mut seed) & 1u64) == 0u64 { .Utf16 } else { .Utf8 }
-        let batch_len: u64 = advance_seed(mut seed) % 6u64
+        let enc: PositionEncoding = if rng.below(2u64) == 0u64 { .Utf16 } else { .Utf8 }
+        let batch_len: u64 = rng.below(6u64)
         let batch: Vec<TextDocumentContentChangeEvent> = Vec.with_capacity(batch_len)
         for _ in 0u64..batch_len {
-            let is_full: bool = oracle.len() > 500u64 || (advance_seed(mut seed) % 10u64) == 0u64
+            let is_full: bool = oracle.len() > 500u64 || rng.below(10u64) == 0u64
             let ev: TextDocumentContentChangeEvent = if is_full {
-                make_full_event(sample_fragment(mut seed, 35u64))
+                make_full_event(sample_fragment(mut rng, 35u64))
             } else {
                 let lines: u64 = scalar_line_starts(oracle).len()
-                let sl: u32 = (advance_seed(mut seed) % (lines + 2u64)).to_u32()
-                let el: u32 = (advance_seed(mut seed) % (lines + 2u64)).to_u32()
-                let sc: u32 = (advance_seed(mut seed) % 24u64).to_u32()
-                let ec: u32 = (advance_seed(mut seed) % 24u64).to_u32()
-                make_ranged_event(sl, sc, el, ec, sample_fragment(mut seed, 12u64))
+                let sl: u32 = rng.below(lines + 2u64).to_u32()
+                let el: u32 = rng.below(lines + 2u64).to_u32()
+                let sc: u32 = rng.below(24u64).to_u32()
+                let ec: u32 = rng.below(24u64).to_u32()
+                make_ranged_event(sl, sc, el, ec, sample_fragment(mut rng, 12u64))
             }
             oracle = oracle_apply_event(oracle, ev, enc)
             batch.push(move ev)
