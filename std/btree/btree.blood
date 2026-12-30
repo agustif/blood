@@ -761,7 +761,7 @@ pub fn std.BTreeMap.contains<K: std.Ord, V: ?Discard>(m: BTreeMap<K, V>, k: K) -
 
 /// Walks non-empty `m` for `k`, recording ancestors in `path`. Returns `(true, node_id, key_idx)`
 /// on an existing key or `(false, leaf_id, insert_idx)` when `k` is absent.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn btree_find_slot<K: std.Ord, V: ?Discard>(m: BTreeMap<K, V>, k: K, mut path: BTreeStack) -> (bool, u32, u64) {
     let cur_id: u32 = m.root
@@ -778,7 +778,7 @@ priv fn btree_find_slot<K: std.Ord, V: ?Discard>(m: BTreeMap<K, V>, k: K, mut pa
 }
 
 /// Inserts `(k, v)` at `insert_idx` of leaf `cur_id`, splitting up `path` if the leaf was full.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn btree_insert_leaf<K, V: ?Discard>(mut m: BTreeMap<K, V>, cur_id: u32, insert_idx: u64, mut path: BTreeStack, move k: K, move v: V) {
     let leaf_nid: u64 = cur_id.to_u64()
