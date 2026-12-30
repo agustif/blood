@@ -1923,9 +1923,9 @@ test "unit_source_memo answers each definition once, remembers an absent source,
     assert some_memo == some_fresh
     let none_memo = build_product_src_digest(mut memo, sites, gone, request)
     let none_fresh = build_product_src_digest(mut fresh, bare, gone, request)
-    assert none_memo == none_fresh && none_memo == blood_core.digest("b2.drive.artifact-src-none.v1", b"")
+    assert none_memo == none_fresh && none_memo == blood_core.digest(blood.emit.UNIT_SOURCE_NONE_DOMAIN, b"")
     assert some_memo != none_memo
-    assert some_memo == blood_core.digest("b2.drive.artifact-src-some.v1", blood_core.packed(direct))
+    assert some_memo == blood_core.digest(blood.emit.UNIT_SOURCE_SOME_DOMAIN, blood_core.packed(direct))
 }
 
 test "build_product_key isolates sanitizers and qv2_native declines sanitized --dev builds" {
@@ -3914,9 +3914,9 @@ priv fn bp_sample_dev_row(id: blood.link.UnitId, lo: u64, move nm: blood_core.De
 }
 
 test "build_product_closure helpers stream effective digests, skip memo clones, and pre-size safely" {
-    let none_ref = blood_core.digest(ARTIFACT_SRC_NONE_DOMAIN, b"")
+    let none_ref = blood.query.as_digest(blood.emit.unit_source_none_digest())
     let src_buf: Vec<u8> = Vec.with_capacity_u8(512u64)
-    let src_hasher = std.hash.Blake3.derive_key_from_cv(ARTIFACT_SRC_SOME_CV)
+    let src_hasher = blood.emit.unit_source_hasher()
     let request = blood.emit.SourceRequest.Traps
 
     // Strings exceed 23 bytes (past inline SSO) and `expr_locs` is non-empty so an accidental
@@ -3934,7 +3934,7 @@ test "build_product_closure helpers stream effective digests, skip memo clones, 
             expr_locs: [compiler.SourceLineCol { line: (i + 1u64).to_u32(), col: 7u32 }]
             dir: "packages/workspace_sample_package/src/subdir_${i}"
         }
-        expected.push(blood_core.digest(ARTIFACT_SRC_SOME_DOMAIN, blood_core.packed(src)))
+        expected.push(blood_core.digest(blood.emit.UNIT_SOURCE_SOME_DOMAIN, blood_core.packed(src)))
         sites.sources.insert(name.clone(), move src)
         names.push(move name)
     }
@@ -4725,7 +4725,7 @@ priv fn bp_run_sc_probed(
             build_product_second_chance(
                 mut product, mut read.cs, mut disk, inv, root, lib, id, read.request,
                 store_dir, read.roots, V2BuildShape {}, src_req, read.sites, read.program,
-                [], 0u64, mut prefetched,
+                [], 0u64, mut prefetched, .FromSites, Map.new(),
             )
         }
         (got, PpfGate.opens())

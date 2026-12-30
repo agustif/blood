@@ -837,11 +837,12 @@ priv fn run_partial_with_leaves(
     let hs = ShardHistorySave.Skip
     let bd = blood.drive_core.EmitProfile {}
     let hc = false
-    let no_sources = Map.new<blood.link.UnitId, compiler.UnitSource>()
-    emit_receipt_prepare_partial_with(
-        plan, mut inp, fixture.receipts, fixture.scope, mut rl,
-        "", mut hs, mut bd, mut hc, no_sources,
-    )?
+    provide { NoUnitSourceLoader } {
+        emit_receipt_prepare_partial_with(
+            plan, mut inp, fixture.receipts, fixture.scope, mut rl,
+            "", mut hs, mut bd, mut hc, EmitSources.Attached,
+        )?
+    }
 }
 
 test "partial emit frees predecoded bodies before the borrowed wave and keeps them on cold short-circuit" {

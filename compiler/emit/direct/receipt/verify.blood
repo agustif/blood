@@ -489,7 +489,7 @@ priv fn emit_receipt_verify_hits(
     let rebuilt: Vec<DirectBuiltShard> = if hit_fn_idxs.len() == 0 {
         []
     } else {
-        emit_attach_missed_sources(folded.shards, hit_fn_idxs, mut inp.fn_units, mut release_leaves, sources)
+        emit_attach_missed_sources_map(folded.shards, hit_fn_idxs, mut inp.fn_units, mut release_leaves, sources)
         emit_direct_run_fn_specs_borrowed(
             inp.table, folded.shards, hit_fn_idxs, inp.fn_units, release_leaves,
             inp.locate, inp.sanitizer, direct_emit_opt_mode(inp.cc), inp.workers,

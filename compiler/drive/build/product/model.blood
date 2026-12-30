@@ -159,6 +159,7 @@ enum BuildSecondChance {
     Miss
     Hit(blood.diag.Rendered)
     HitNeedJson
+    NeedSources
 }
 
 /// Verified native proof retained in memory for one build invocation.
