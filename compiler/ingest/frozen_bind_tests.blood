@@ -86,17 +86,20 @@ priv fn frozen_m1_par_meta(units: Vec<SourceUnit>, workers: u64, need: M1Needs) 
     let (infos, _) = fbt_m1(.Units(units.view_of()), workers, need, false)
     infos
 }
+
 /// M1 that keeps every parsed `Surface` for M2 (`frozen_m2_par_cached_list`): `surfs[i]` is unit
 /// `i`'s syntax, `None` when it did not parse.
 priv fn frozen_m1_par_keep(units: Vec<SourceUnit>, workers: u64, need: M1Needs) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
     fbt_m1(.Units(units.view_of()), workers, need, true)
 }
+
 priv fn fbt_m1(
     list: UnitList, workers: u64, need: M1Needs, keep: bool,
 ) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
     let pkgs = pack_unit_pkgs_list([], list)
     frozen_m1_par_inner_list(list, workers, need, keep, pkgs.view_of())
 }
+
 priv fn fbt_m1_ex(u: SourceUnit, need: M1Needs, mut sc: blood.ParseScratch) -> M1FileInfo {
     fb_m1_of_ex_scratch(u, need, mut sc, package_of_path(u.path))
 }
@@ -559,7 +562,9 @@ test "frozen_bind: affected_ops, UnitList.Ops and lazy_meta gating match full st
     let op_order = stage_v3_affected_ops(delta)
     assert op_order.len() == 2 && op_order[0] == 2u64 && op_order[1] == 3u64
     let ops_list = UnitList.Ops { ops: delta.ops.view_of(), order: op_order.view_of() }
-    let (no_meta, no_surfs) = fbt_m1(ops_list, 2, M1Needs { project: true }, false)
+    let (no_meta, no_surfs) = fbt_m1(
+        ops_list, 2, M1Needs { project: true, lazy_meta: false }, false,
+    )
     assert no_surfs.len() == 0 && no_meta.len() == 2
     assert no_meta[1].refs.dot_members.len() == 0 && no_meta[1].refs.paths.len() == 0 && !no_meta[1].refs.has_quote
     let (with_meta, _) = fbt_m1(ops_list, 2, M1Needs { project: true, lazy_meta: true }, false)
@@ -3504,7 +3509,8 @@ test "frozen_bind: M1DeclRow stays 488 B via side tables and reserves decls + de
     let src = "namespace sl;\n@derive(std.Eq)\npub struct S0 { x: u64 }\npub service Empty {}\npub enum E { A, B }\n"
     for i in 0u64..13u64 { src.push("pub fn f_${i}() -> u64 { ${i} }\n") }
     let di = fbt_m1_ex(fb_unit("src/d.blood", src), M1Needs { project: true }, mut sc)
-    assert di.faults.len() == 0u64 && di.decls.len() == 17u64 && di.decls.cap() == 17u64
+    assert di.faults.len() == 0u64
+    assert di.decls.len() == 17u64 && di.decls.cap() == 17u64
     assert di.claims.len() == 1u64 && di.claims.cap() == 1u64
     // Only Empty (service_ops = Some([])) and E (reserved_members = ["A", "B"]) enter extras.
     assert di.extras.len() == 2u64
@@ -3553,18 +3559,26 @@ test "frozen_bind: cold enrichment updates and preserves trailing WrittenType ma
 
 test "M1 skip_bodies preserves M1FileInfo, guards lazy_meta/keep_surface, and restores scratch" {
     let src = std.text.join([
-        "namespace m1s;", "@derive(std.Eq)", "pub struct Item {",
-        "    /// Value doc.", "    v: u64", "}", "pub enum Kind { A, B(u64) }",
+        "namespace m1s;",
+        "@derive(std.Eq)",
+        "pub struct Item {",
+        "    /// Value doc.",
+        "    v: u64",
+        "}",
+        "pub enum Kind { A, B(u64) }",
         "pub trait Op { fn run(x: Self, n: u64) -> u64 { x.ping() + n } }",
-        "pub service Svc {", "    /// Tick.", "    fn tick(k: u64) -> u64", "}",
+        "pub service Svc {",
+        "    /// Tick.",
+        "    fn tick(k: u64) -> u64",
+        "}",
         "pub fn Item.ping(it: Item) -> u64 { let s = \"}\"; it.v + s.len }",
         "impl Op for Item { fn run(x: Self, n: u64) -> u64 { x.ping() + n } }",
         "test \"t\" { let x = 1 + 2; assert x == 3 }",
     ], "\n")
     let u = fb_unit("src/m1s.blood", src)
     let sc = blood.parse_scratch_new()
-    let full = fbt_m1_ex(u, M1Needs { project: true, skip_bodies: false }, mut sc)
-    let skim = fbt_m1_ex(u, M1Needs { project: true, skip_bodies: true }, mut sc)
+    let full = fbt_m1_ex(u, M1Needs { project: true, lazy_meta: false, skip_bodies: false }, mut sc)
+    let skim = fbt_m1_ex(u, M1Needs { project: true, lazy_meta: false, skip_bodies: true }, mut sc)
     assert !sc.skip_bodies && sc.keep_doc_text
     assert full.faults.len() == 0 && skim.faults.len() == 0
     assert skim.ns == full.ns && skim.lin_count == full.lin_count
@@ -3598,7 +3612,8 @@ test "M1 skip_bodies preserves M1FileInfo, guards lazy_meta/keep_surface, and re
     // Balanced-brace body error is deferred when skip_bodies is active, proving the body was skipped.
     let bad_body = fb_unit("src/bad_body.blood", "namespace m1s;\npub fn f() -> u64 { let = }\n")
     let bb_skim = fbt_m1_ex(bad_body, M1Needs { project: true, skip_bodies: true }, mut sc)
-    assert bb_skim.faults.len() == 0 && bb_skim.decls.len() == 1 && !sc.skip_bodies
+    assert bb_skim.faults.len() == 0 && bb_skim.decls.len() == 1
+    assert !sc.skip_bodies
 
     // Earlier body error + later header error re-parses in full so the earlier error wins;
     // a stray doc inside a body fails in `docs_attached` before item parsing in both modes.
@@ -3617,12 +3632,14 @@ test "M1 skip_bodies preserves M1FileInfo, guards lazy_meta/keep_surface, and re
     // lazy_meta and keep_surface both refuse to skip bodies, and a caller's skip_bodies = true is restored.
     sc.skip_bodies = true
     let lm = fbt_m1_ex(u, M1Needs { project: true, lazy_meta: true, skip_bodies: true }, mut sc)
-    assert sc.skip_bodies && lm.refs.dot_members.len() > 0
+    assert sc.skip_bodies
+    assert lm.refs.dot_members.len() > 0
     let bb_pkg = package_of_path(bad_body.path)
     let (ki, ks) = fb_m1_of_keep_scratch(
         bad_body, M1Needs { project: true, skip_bodies: true }, mut sc, bb_pkg,
     )
-    assert sc.skip_bodies && ki.faults.len() == 1 && ki.faults[0].whole_file && ks is .None
+    assert sc.skip_bodies
+    assert ki.faults.len() == 1 && ki.faults[0].whole_file && ks is .None
 }
 
 test "frozen_bind: M2 skips unbound enrichment when a whole-file parse fault appears under Full hints" {
