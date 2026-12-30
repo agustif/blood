@@ -4,8 +4,9 @@
 // - `pub impl`, `@derive pub impl`, and `pub` on `impl` methods or `layer`
 //   operations are now rejected with `syntax_error` (joining `priv` on `impl`
 //   methods and `layer` operations, including `@intrinsic` `impl` signatures).
-//   Remove the `pub` or `priv` marker; `impl` blocks stay bare and operation
-//   visibility is declared on the `trait` or `service`.
+//   Remove `pub` from `impl` blocks and `pub`/`priv` from operations (operation
+//   visibility is declared on the `trait` or `service`). `priv impl` and
+//   `@derive priv impl` remain valid.
 
 Migration {
     schema_version: 1

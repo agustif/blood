@@ -627,7 +627,8 @@ priv fn refuse_member_vis(owner: BodyOwner, m: blood.SurfaceItem) fails { blood.
         .Impl => ("impl", "trait")
         .Layer => ("layer", "service")
     }
-    fail word_reject(blood.Code.Syntax, m.span, "${kind} operation `${m.name}` cannot be marked `${kw}`; visibility is declared on the `${decl}`, so omit `${kw}` here")
+    let at = m.vis_span ?? m.span
+    fail word_reject(blood.Code.Syntax, at, "${kind} operation `${m.name}` cannot be marked `${kw}`; visibility is declared on the `${decl}`, so omit `${kw}` here")
 }
 
 /// Refuse a bodiless method signature inside an `impl` or `layer`.
