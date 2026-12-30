@@ -9,8 +9,8 @@ test "store vintage digests exactly the listed live wire/format tags, so any cha
     assert blood.codec.STEM_DOMAIN == "blood.stem.v1" && blood.codec.IFACE_STEM_DOMAIN == "blood.iface-stem.v1"
     assert blood.FACTS_SIG_DOMAIN == "b2.facts-sig.v16"
     assert blood.SOLVED_UNIT_DOMAIN == "b2.solved-unit.v24"
-    assert blood.ingest.LINEAGE_DOMAIN == "b2.store.lineage.v2"
-    assert blood.ingest.PRIVATE_KEY_DOMAIN == "b2.store.private-key.v2"
+    assert blood.ingest.LINEAGE_DOMAIN == "blood.store.lineage.v3"
+    assert blood.ingest.PRIVATE_KEY_DOMAIN == "blood.store.private-key.v3"
     assert blood.ingest.RECORD_KEY_DOMAIN == "b2.store.record.v1" && blood.ingest.SLOT_DEF_DOMAIN == "b2.store.slot_def.v1"
     assert blood.ingest.SOURCEMAP_DOMAIN == "b2.store.sourcemap.v2"
     assert blood.ingest.SLOT_FORM_VERSION == 5
@@ -34,7 +34,7 @@ test "store vintage digests exactly the listed live wire/format tags, so any cha
     for k in 0..listed.len() { assert listed.byte(k) == joined[k] }
     let expected = blood.digest("b2.store.vintage.v1", joined.view_of())
     assert store_vintage().eq(expected)
-    let want_hex = "b6a0044ae9a52e889bc78f08aee7d91555ad48d29429f66d53448807de37446d"
+    let want_hex = "932399ff44da056a7484a19f1b2f1010c02e7ed8e97dff44d441bee008fd8b4e"
     assert blood.Hash.hex(store_vintage()) == want_hex
     // Retired V1 and phantom domains hash nothing and must never return.
     assert !listed.contains("b2.store.form.v2") && !listed.contains("b2.store.binding.v3")

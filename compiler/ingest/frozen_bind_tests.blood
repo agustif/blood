@@ -411,8 +411,10 @@ test "frozen_bind: a derive claim keeps its lexical namespace and a reprinted st
     let (claims, _) = surface_derive_claims(s, "src/c.blood")
     assert claims.len() == 2 && claims[0].lex == "fbk" && claims[1].lex == "fbk" && claims[0].full == "fbk.Eq_for_Row"
     let Result.Ok(ps) = cold_parse_unit(fb_unit("src/p.blood", "namespace fbk;\n@derive impl Eq for Row;\n")) else { fail NotFound {} }
-    let (_, sname) = item_store_names(ps, "src/p.blood", ps.items[0])?
-    assert sname == claims[0].full && fb_item_key(ps, "src/p.blood", ps.items[0], sname) == Option<BindKey>.Some(bind_key_of_store_name(sname))
+    let p_pkg = package_of_path("src/p.blood")
+    let (_, sname) = item_store_names(ps, "src/p.blood", p_pkg, ps.items[0])?
+    let got_k = fb_item_key(ps, "src/p.blood", p_pkg, ps.items[0], sname)
+    assert sname == claims[0].full && got_k == .Some(bind_key_of_store_name(sname))
 }
 
 /// `struct inner.Cell` is bound in `inner` and nothing else in its file names it, so its stub's
@@ -761,10 +763,7 @@ priv fn fbt_ck_dense_fixture() -> Vec<CheckoutEntry> {
     entries.push(fbt_ck_entry(row, p_long_c, ns_long, "shared_priv_helper_long", true, 3)); row += 1
     entries.push(fbt_ck_entry(row, p_long_b, "blood.ingest.solo", "only_dot", false, 0)); row += 1
     entries.push(fbt_ck_entry(row, p_long_c, "blood.ingest.solo", "only_priv", true, 0)); row += 1
-    let ik = BindKey.Impl {
-        trait_key: ImplTypeKey.Path { ns: "std", name: "Eq", args: [] },
-        head_key: ImplTypeKey.Path { ns: ns_long.clone(), name: "TargetType", args: [] },
-    }
+    let ik = it_impl_key("std", "Eq", ns_long, "TargetType")
     entries.push(CheckoutEntry { row, key: ik.clone(), stored: "blood.ingest.Eq_for_TargetType", path: p_long_a.clone(), lineage: BindKey.lineage(ik, 0) }); row += 1
     let size = 13u64 * 2u64 + 1u64
     let found = 0u64

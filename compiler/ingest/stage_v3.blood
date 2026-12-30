@@ -1146,7 +1146,10 @@ priv fn stage_seeded_once(delta: IngestDelta, rule: CommitRule, workers: u64, mo
     let skimmed = bodies is .Skim && !flags.keep_surfs && !lazy_meta
     if skimmed { did_skim = true }
     let need = M1Needs { project: true, lazy_meta, skip_bodies: skimmed }
-    let (infos, cached_surfs) = frozen_m1_par_inner_list(units, workers, need, flags.keep_surfs)
+    let unit_pkgs = pack_unit_pkgs_list(delta.pkgs, units)
+    let (infos, cached_surfs) = frozen_m1_par_inner_list(
+        units, workers, need, flags.keep_surfs, unit_pkgs.view_of(),
+    )
     // Retry before indexing if M1 already hit a whole-file parse fault: every skimmed attempt
     // reaching M2 then starts with `UnboundHints.Full`, so any `whole_file` fault in `bound` is
     // new and `fb_m2_enrich_unbound` skips both full enrichment and `mark_private_companions`.
@@ -1164,9 +1167,9 @@ priv fn stage_seeded_once(delta: IngestDelta, rule: CommitRule, workers: u64, mo
     let staged = Sv3StagedFiles {}
     let faults: Vec<LocatedFault> = []
     if !sv3_same_pkgs(ix.pkgs, pkgs) {
-        let check_ext = ix.entries.len() > 0 && pkgs_any_external(pkgs)
-        if ix.privs.len() > 0 || check_ext { sv3_ensure_staged(mut staged, infos) }
-        if check_ext && ix_has_reclassified_external_impl(ix, staged.files, ix.pkgs, pkgs) {
+        let check_entries = ix.entries.len() > 0
+        if ix.privs.len() > 0 || check_entries { sv3_ensure_staged(mut staged, infos) }
+        if check_entries && ix_has_reclassified_external_impl(ix, staged.files, ix.pkgs, pkgs) {
             sv3_fail_partial(ix, infos)?
         }
         ix_set_pkgs(mut ix, pkgs.clone(), staged.files, mut faults)

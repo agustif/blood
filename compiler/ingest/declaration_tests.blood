@@ -163,22 +163,71 @@ test "a mounted private title ending in a colon reserves its entire name" {
     assert c.faults[0].diags[0].args[0] is blood.DiagArg.Word { text: "p.case: v1.0:" }
 }
 
-test "private impl ownership is file scoped alongside private and public impls in other packages" {
+test "written impl ownership is package scoped across private and bare impls in other packages" {
     let head = "namespace p; priv trait Show { fn show(r: Self) -> u64; } priv struct Row { n: u64 }"
     let body = "impl Show for Row { fn show(r: Row) -> u64 { r.n } }"
-    for prefix in ["priv ", "pub ", ""] {
-        let a = sv3_unit("dep/a.blood", "$head priv $body")
-        let b = sv3_unit("src/a.blood", "$head $prefix$body")
-        let c = stage_projected(sv3_upsert_delta([b, a]), .WhenClean, 2)?
-        assert c.faults.len() == 0 && c.moves.len() == 6
-        let dep = bind_key_of_store_name(vis_private_key("dep/a.blood", "p.Show_for_Row"))
-        let src = if prefix == "priv " {
-            bind_key_of_store_name(vis_private_key("src/a.blood", "p.Show_for_Row"))
-        } else { it_impl_key("p", "Show", "p", "Row") }
-        for key in [dep, src] {
-            assert lookup_key(c.index, key) == ProbeHit.Hit { lineage: BindKey.lineage(key, 0) }
+    let dep = BindKey.Impl {
+        pkg: blood.PackageId.of_root("dep"),
+        trait_key: it_path_key("p", "Show"),
+        head_key: it_path_key("p", "Row"),
+    }
+    let src = it_impl_key("p", "Show", "p", "Row")
+    assert dep != src
+    for left in ["priv ", ""] {
+        for right in ["priv ", "pub ", ""] {
+            let a = sv3_unit("dep/a.blood", "$head $left$body")
+            let b = sv3_unit("src/a.blood", "$head $right$body")
+            let c = stage_projected(sv3_upsert_delta([b, a]), .WhenClean, 2)?
+            assert c.faults.len() == 0 && c.moves.len() == 6
+            for key in [dep.clone(), src.clone()] {
+                let want = ProbeHit.Hit { lineage: BindKey.lineage(key, 0) }
+                assert lookup_key(c.index, key) == want
+            }
         }
     }
+}
+
+test "claim_declaration scopes ~impl: keys to their package and shares structural slots" {
+    let a = blood.PackageId.of_root("a")
+    let b = blood.PackageId.of_root("b")
+    let claims = Declarations {}
+    let slot_a = Lineage { hi: 10, lo: 1 }
+    let slot_b = Lineage { hi: 10, lo: 2 }
+    let ia = vis_impl_key(a, "p.Show_for_Row")
+    let ib = vis_impl_key(b, "p.Show_for_Row")
+
+    // Wrong-package and malformed `~impl:` keys are rejected without mutating `claims`.
+    assert claim_declaration(mut claims, a, "a/x.blood", ib, .Some(slot_a))
+        == .Some(("p.Show_for_Row", "a/x.blood"))
+    assert claim_declaration(mut claims, a, "a/x.blood", "~impl:bad:p.X", .Some(slot_a))
+        == .Some(("bad:p.X", "a/x.blood"))
+    assert claims.owners.len() == 0 && claims.exports.len() == 0 && claims.slots.len() == 0
+
+    // Same-package `~impl:` collides with `~impl:` and `pub fn`; another package does not.
+    assert claim_declaration(mut claims, a, "a/x.blood", ia, .Some(slot_a)) is .None
+    assert claims.exports.len() == 0
+    assert claim_declaration(mut claims, a, "a/y.blood", ia, .None)
+        == .Some(("p.Show_for_Row", "a/x.blood"))
+    assert claim_declaration(mut claims, a, "a/y.blood", "p.Show_for_Row", .None)
+        == .Some(("p.Show_for_Row", "a/x.blood"))
+    assert claim_declaration(mut claims, b, "b/x.blood", ib, .Some(slot_b)) is .None
+    let c = blood.PackageId.of_root("c")
+    assert claim_declaration(mut claims, c, "c/x.blood", "p.Show_for_Row", .None) is .None
+
+    // Same-package `priv impl` and bare `impl` with the same structural slot collide and roll back.
+    let priv_alt = vis_private_key("a/y.blood", "p.p_Show_for_Row")
+    assert claim_declaration(mut claims, a, "a/y.blood", priv_alt, .Some(slot_a))
+        == .Some(("p.Show_for_Row", "a/x.blood"))
+    assert claim_declaration(mut claims, a, "a/y.blood", priv_alt, .None) is .None
+
+    // `priv impl` first, then bare `impl` with a different marker spelling and same slot.
+    let slot_p = Lineage { hi: 11, lo: 1 }
+    let priv_first = vis_private_key("a/p.blood", "p.Eq_for_Row")
+    let bare_alt = vis_impl_key(a, "p.p_Eq_for_Row")
+    assert claim_declaration(mut claims, a, "a/p.blood", priv_first, .Some(slot_p)) is .None
+    assert claim_declaration(mut claims, a, "a/q.blood", bare_alt, .Some(slot_p))
+        == .Some(("p.Eq_for_Row", "a/p.blood"))
+    assert claim_declaration(mut claims, a, "a/q.blood", bare_alt, .None) is .None
 }
 
 test "private impl markers still collide with explicit and derived owners within a package" {
@@ -256,7 +305,8 @@ test "release_declaration frees public and private markers without touching sibl
     assert claim_declaration(mut claims, b, "b/z.blood", vis_private_key("b/z.blood", "p.Drop"), .None) == .Some(("p.Drop", "b/y.blood"))
     assert claim_declaration(mut claims, a, "a/z.blood", vis_private_key("a/z.blood", "p.Hidden"), .None) == .Some(("p.Hidden", "a/x.blood"))
     release_declaration(mut claims, a, "a/x.blood", priv_a)
-    assert claims.slots.len() == 1u64
+    // `slots` indexes `owners`, so removing any owner clears `slots`.
+    assert claims.slots.len() == 0u64
     assert claim_declaration(mut claims, b, "b/z.blood", vis_private_key("b/z.blood", "p.Hidden"), .None) == .Some(("p.Hidden", "b/y.blood"))
     assert claim_declaration(mut claims, a, "a/z.blood", vis_private_key("a/z.blood", "p.Hidden"), .None) is .None
 

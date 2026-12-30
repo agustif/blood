@@ -30,12 +30,12 @@ pub enum ImplTypeKey {
     Unknown
 }
 
-/// R1 uses `Impl` for a written public impl. Private impls and derive claims are
-/// `Item`s under their markers, including the declaring file for a private marker.
+/// R1 uses `Impl` for every written impl (both bare and, in 0.0.29, `priv`), scoped by its
+/// declaring package. Derive claims stay `Item`s under their markers.
 @derive(Eq, std.Hash, bind.Pack)
 pub enum BindKey {
     Item { scope: VisScope, ns: str, name: str }
-    Impl { trait_key: ImplTypeKey, head_key: ImplTypeKey }
+    Impl { pkg: blood.PackageId, trait_key: ImplTypeKey, head_key: ImplTypeKey }
 }
 
 /// One label in a package namespace, also used to find private siblings. A package that writes another

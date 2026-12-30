@@ -289,7 +289,8 @@ priv fn sv3_apply_m1_infos(
         for j in 0..info.decls.len() {
             let d = info.decls[j]
             if is_spoofed_private_key(d.key, d.store_name) {
-                faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [reserved_priv_prefix_diag(d.span)] })
+                let diag = reserved_prefix_diag(d.store_name, d.span)
+                faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
                 continue
             }
             if ext_name is .Some(pkg_name) {

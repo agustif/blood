@@ -347,7 +347,12 @@ priv fn callable_member_names(s: blood.Surface, members: [blood.SurfaceMemberId]
     names
 }
 
-priv fn cold_m1_from_surface_ex(unit: SourceUnit, s: blood.Surface, need: M1Needs) -> M1FileInfo {
+priv fn cold_m1_from_surface_ex(
+    unit: SourceUnit,
+    pkg: blood.PackageId,
+    s: blood.Surface,
+    need: M1Needs,
+) -> M1FileInfo {
     let origin = UnitOrigin.File { path: unit.path.clone(), digest: source_digest(unit.text) }
     // Collect derive claims before reserving `decls` so files with `@derive` do not double the
     // `M1DeclRow` buffer; `claim_faults` are still appended after item faults to preserve order.
@@ -358,10 +363,10 @@ priv fn cold_m1_from_surface_ex(unit: SourceUnit, s: blood.Surface, need: M1Need
     let faults: Vec<LocatedFault> = []
     for k in 0..s.items.len() {
         let it = s.items[k]
-        let (full, sname) = try { item_store_names(s, unit.path, it)? } catch {
+        let (full, sname) = try { item_store_names(s, unit.path, pkg, it)? } catch {
             blood.Rejected { diags } => { faults.push(fb_fault(unit.path, it.span, diags)); continue }
         }
-        if fb_item_key(s, unit.path, it, sname) is Option.Some(key) {
+        if fb_item_key(s, unit.path, pkg, it, sname) is Option.Some(key) {
             let impl_slot = key.impl_slot()
             let lex = fb_trait_lex(it.ns, s.ns)
             let projection: Option<ItemProjection> = if need.project { .Some(item_projection(s, unit.text, k, full)) } else { .None }
