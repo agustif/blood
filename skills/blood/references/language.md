@@ -46,7 +46,7 @@ Write `pub` on items and `pub struct` fields other files use. Bare items still p
 existing `priv` unless changing lookup. Bare `@sealed` seals a `trait` (`impl`), non-extern
 `service` (`layer L: S`; `provide` and `layer X = { ... }` stay open) or `struct` (literals, `..`,
 patterns) to its exact home; `pub` fields stay readable/writable (keep invariant fields `priv`). A
-trait's same-home primary `@deriver` may impl `@sealed` traits or emit `priv fn` ops (calls stay sealed).
+trait's same-home primary `@deriver` may impl its own `@sealed` trait or `priv fn` ops (calls stay sealed).
 
 Each package can declare `p.helper` once (`priv`, `pub` or bare); changing files or visibility
 does not allow a second. Rename one side of a `duplicate_definition`. Locals may shadow top-level
