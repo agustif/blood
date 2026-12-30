@@ -1,4 +1,4 @@
-# ui.documents
+# machost
 
 The file paths macOS asks a desktop `ui` app to open: a double-click in Finder, "Open With",
 `open -a App file.md`, files dropped on the Dock icon. Works on cold launch and while the app is
@@ -10,7 +10,7 @@ systems.
 `package.blood` (the app needs no `ffi` block of its own):
 
 ```blood
-Dep { name: "ui.documents", source: .Git { url: "...", rev: "...", path: "pkg/ui/documents" }, allow_ffi: true, allow_callbacks: ["blood_ui_documents_open_urls"] }
+Dep { name: "machost", source: .Git { url: "...", rev: "...", path: "pkg/machost" }, allow_ffi: true, allow_callbacks: ["blood_machost_open_urls"] }
 ```
 
 Blood requires every package named `ui.*` to come from the same repository as `ui`, so `ui`,
@@ -18,12 +18,12 @@ Blood requires every package named `ui.*` to come from the same repository as `u
 
 ```blood
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.documents.DocumentsSys, ui.documents.Host.Live } {
-        let _ = ui.documents.install()          // once, before the first window opens
+    provide { ui.WindowHost, machost.Sys, machost.Host.Live } {
+        let _ = machost.install()          // once, before the first window opens
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
         while r.next(mut state, shell, draw, update) {
-            let paths = ui.documents.take()     // Vec<str>, never blocks
+            let paths = machost.take_documents()     // Vec<str>, never blocks
             if !paths.is_empty() {
                 open_documents(mut state, paths)
                 r.invalidate_all()
@@ -36,14 +36,14 @@ pub fn main() -> u8 {
 
 - `install() -> Installed`: `Ready` on success; `Unsupported` off macOS; `NoHost` when the program
   does not link the `ui` macOS host. Call it on the main thread before the first window opens.
-- `take() -> Vec<str>`: the paths received since the last call, in order. Absolute file paths,
+- `take_documents() -> Vec<str>`: the paths received since the last call, in order. Absolute file paths,
   percent-decoding already done. Non-file URLs are skipped.
-- `pending() -> u64`: how many are waiting.
-- Tests: `provide { ui.documents.Host.Memory }` and `ui.documents.MemoryCtrl.open([...])`.
+- `pending_documents() -> u64`: how many are waiting.
+- Tests: `provide { machost.Host.Memory }` and `machost.MemoryCtrl.open_documents([...])`.
 
 No timer is needed. When paths arrive, the handler posts the host's own wake event, so a blocked
 `Runner.next` returns and the loop body above runs right away. With `ui.app.run` (which has no
-per-turn hook), call `take()` from a `Shell.every` timer message instead.
+per-turn hook), call `take_documents()` from a `Shell.every` timer message instead.
 
 ## How it works
 
@@ -71,6 +71,6 @@ is the main thread, so nothing is locked; calls from another thread return nothi
 ## Tests
 
 ```sh
-blood check pkg/ui/documents/
-blood test pkg/ui/documents/
+blood check pkg/machost/
+blood test pkg/machost/
 ```

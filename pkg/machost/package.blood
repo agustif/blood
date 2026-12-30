@@ -1,11 +1,11 @@
-/// Open-document requests for desktop `ui` apps (`namespace ui.documents`): the file paths
+/// Open-document requests for desktop `ui` apps (`namespace machost`): the file paths
 /// Finder / Launch Services asks the app to open (double-click, "Open With", `open -a App file`,
 /// files dropped on the Dock icon), on cold launch and while running. Pure Blood over the
 /// Objective-C runtime (`@objc` extern service); no C or Objective-C source. A no-op off macOS.
 /// It binds the few runtime calls it needs itself instead of depending on `objc`: as a fetched
 /// dependency `objc` fails a bare `blood check` (its `std.Unsafe` helpers, see `pkg/objc/README.md`).
 Package {
-    name: "ui.documents"
+    name: "machost"
     src: "."
     caps: []
     test_caps: []
@@ -19,7 +19,7 @@ Package {
             "objc_registerClassPair",
             "objc_release",
             "sel_registerName",
-            "blood_ui_documents_*",
+            "blood_machost_*",
             "class_addMethod",
             "class_getInstanceMethod",
             "objc_getAssociatedObject",
