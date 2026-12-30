@@ -3,8 +3,40 @@
 namespace machost
 
 priv struct MemoryState {
-    priv installs: u64,
-    priv paths: Vec<str>,
+    priv installs: u64
+    priv documents: Vec<str>
+    priv menus: Vec<str>
+    priv items: Vec<str>
+    priv disabled: Vec<str>
+    priv checked: Vec<str>
+    priv commands: Vec<str>
+    priv drops: Vec<Drop>
+    priv windows: Vec<Window>
+    priv recents: Vec<str>
+}
+
+/// Collects into `out` one line per entry: an item's identifier, `native:SELECTOR`, `-` for a
+/// separator, and `>TITLE` then the nested lines then `<` for a submenu.
+priv fn outline(entries: [Entry], mut out: Vec<str>, mut ids: Vec<str>) {
+    for e in entries {
+        match e {
+            Entry.Item { id, .. } => {
+                out.push(id.clone())
+                ids.push(id.clone())
+            }
+            Entry.Native { selector, .. } => out.push("native:${selector}")
+            Entry.Separator => out.push("-")
+            Entry.Submenu { menu: child } => {
+                out.push(">${child.title}")
+                outline(child.entries, mut out, mut ids)
+                out.push("<")
+            }
+        }
+    }
+}
+
+priv fn drop_str(mut v: Vec<str>, s: str) {
+    v.retain { x => x != s }
 }
 
 /// Control handle paired with `Host.Memory`.
@@ -13,21 +45,127 @@ pub service MemoryCtrl {
     fn open_documents(paths: Vec<str>)
     /// How many times `install` was called.
     fn installs() -> u64
+    /// Whether the item `id` is enabled / checked.
+    fn item_enabled(id: str) -> bool
+    fn item_checked(id: str) -> bool
+    /// Drops `paths` on the window titled `window`.
+    fn drop_files(window: str, paths: Vec<str>)
+    /// Adds a window (visible, not key) as if the host had opened it.
+    fn add_window(number: i64, title: str, frame: Frame)
 }
 
-/// Pure `Host` layer for unit tests on every platform. `install` always answers `Ready`.
+/// Pure `Host` layer for unit tests on every platform. `install` and `set_menus` always answer
+/// `Ready`; `set_window_frame` accepts any frame for a known window. `menu_bar` answers the menus
+/// last given to `set_menus` in a short form: `#TITLE` per menu, an item's identifier,
+/// `native:SELECTOR`, `-` for a separator, and `>TITLE` ... `<` around a submenu.
 pub layer Host.Memory: Host, MemoryCtrl {
-    let state: Shared<Mutex<MemoryState>> = Shared.new_mutex(MemoryState { installs: 0u64, paths: [] })
+    let state: Shared<Mutex<MemoryState>> = Shared.new_mutex(MemoryState {
+        installs: 0u64, documents: [], menus: [], items: [], disabled: [], checked: [], commands: [], drops: [], windows: [], recents: [],
+    })
 
     fn open_documents(paths: Vec<str>) {
-        state.with_mutex { mut st => for p in paths { st.paths.push(p.clone()) } }
+        state.with_mutex { mut st => for p in paths { st.documents.push(p.clone()) } }
     }
     fn installs() -> u64 { state.with_mutex { mut st => st.installs } }
+    fn choose_item(id: str) -> bool {
+        state.with_mutex { mut st =>
+            if st.items.contains(id) && !st.disabled.contains(id) {
+                st.commands.push(id.clone())
+                true
+            } else {
+                false
+            }
+        }
+    }
+    fn menu_bar() -> Vec<str> { state.with_mutex { mut st => st.menus.clone() } }
+    fn item_enabled(id: str) -> bool { state.with_mutex { mut st => st.items.contains(id) && !st.disabled.contains(id) } }
+    fn item_checked(id: str) -> bool { state.with_mutex { mut st => st.checked.contains(id) } }
+    fn drop_files(window: str, paths: Vec<str>) {
+        state.with_mutex { mut st => for p in paths { st.drops.push(Drop { window: window.clone(), path: p.clone() }) } }
+    }
+    fn add_window(number: i64, title: str, frame: Frame) {
+        state.with_mutex { mut st => st.windows.push(Window { number, title: title.clone(), frame, visible: true, key: false }) }
+    }
 
-    fn install() -> Installed {
+    fn install() -> Status {
         state.with_mutex { mut st => st.installs += 1u64 }
         .Ready
     }
-    fn pending_documents() -> u64 { state.with_mutex { mut st => st.paths.len() } }
-    fn take_documents() -> Vec<str> { state.with_mutex { mut st => std.mem.take(mut st.paths) } }
+    fn pending_documents() -> u64 { state.with_mutex { mut st => st.documents.len() } }
+    fn take_documents() -> Vec<str> { state.with_mutex { mut st => std.mem.take(mut st.documents) } }
+
+    fn set_menus(menus: Vec<Menu>) -> Status {
+        state.with_mutex { mut st =>
+            st.menus.clear()
+            st.items.clear()
+            st.disabled.clear()
+            st.checked.clear()
+            for m in menus {
+                st.menus.push("#${m.title}")
+                outline(m.entries, mut st.menus, mut st.items)
+            }
+        }
+        .Ready
+    }
+    fn take_commands() -> Vec<str> { state.with_mutex { mut st => std.mem.take(mut st.commands) } }
+    fn set_item_enabled(id: str, on: bool) -> bool {
+        state.with_mutex { mut st =>
+            if !st.items.contains(id) { return false }
+            drop_str(mut st.disabled, id)
+            if !on { st.disabled.push(id.clone()) }
+            true
+        }
+    }
+    fn set_item_checked(id: str, on: bool) -> bool {
+        state.with_mutex { mut st =>
+            if !st.items.contains(id) { return false }
+            drop_str(mut st.checked, id)
+            if on { st.checked.push(id.clone()) }
+            true
+        }
+    }
+
+    fn accept_drops() -> u64 { 0u64 }
+    fn take_drops() -> Vec<Drop> { state.with_mutex { mut st => std.mem.take(mut st.drops) } }
+    fn simulate_drop(paths: Vec<str>) -> bool {
+        state.with_mutex { mut st =>
+            if st.windows.is_empty() { return false }
+            let title = st.windows[0].title.clone()
+            for p in paths { st.drops.push(Drop { window: title.clone(), path: p.clone() }) }
+            true
+        }
+    }
+
+    fn windows() -> Vec<Window> {
+        state.with_mutex { mut st =>
+            let out: Vec<Window> = []
+            for w in st.windows {
+                out.push(Window { number: w.number, title: w.title.clone(), frame: w.frame, visible: w.visible, key: w.key })
+            }
+            out
+        }
+    }
+    fn set_window_frame(number: i64, frame: Frame) -> bool {
+        state.with_mutex { mut st =>
+            let hit = false
+            for w in mut st.windows {
+                if w.number == number {
+                    w.frame = frame
+                    hit = true
+                }
+            }
+            hit
+        }
+    }
+
+    fn note_recent(path: str) -> bool {
+        state.with_mutex { mut st =>
+            let next: Vec<str> = [path.clone()]
+            for r in st.recents { if r != path { next.push(r.clone()) } }
+            st.recents = next
+        }
+        true
+    }
+    fn recents() -> Vec<str> { state.with_mutex { mut st => st.recents.clone() } }
+    fn clear_recents() { state.with_mutex { mut st => st.recents.clear() } }
 }

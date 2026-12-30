@@ -1,0 +1,89 @@
+/// Open-document requests.
+///
+/// macOS asks an application to open documents with an Apple event that AppKit turns into
+/// `-[NSApplicationDelegate application:openURLs:]`. The `ui` host's delegate class
+/// (`UiAppDelegate`, `pkg/ui/mac/shell_mac.m`) does not implement it, so the paths never reach
+/// the app. `install` adds that method to the host's delegate class through the Objective-C
+/// runtime; the method queues the file paths, and `take_documents` hands them to the app.
+/// Because the class exists from process start and the host only creates its delegate instance
+/// when the first window opens, the method is in place before AppKit dispatches the launch
+/// documents.
+namespace machost
+
+/// The delegate method AppKit calls with the documents to open.
+priv const OPEN_URLS: str = "application:openURLs:"
+/// Never sent; its unique selector address keys the queue on the delegate class.
+priv const DOCUMENT_QUEUE: str = "blood_machost_documents"
+
+/// The queue of pending `NSString` paths, or `None` before `install`.
+priv fn document_queue() -> Option<Obj> needs { Sys } {
+    let .Some(cls) = class_named(HOST_APP_DELEGATE) else { return .None }
+    assoc(class_obj(cls), DOCUMENT_QUEUE)
+}
+
+/// Appends the path of every file URL in the `NSArray` `urls` to `q`; answers how many.
+priv fn queue_file_paths(q: Obj, urls: Obj) -> u64 needs { Sys } {
+    let queued = 0u64
+    if std.os.target_os() == 1u8 {
+        let n = Sys.count(urls)
+        for i in 0..n {
+            if Sys.at(urls, i) is .Some(url) {
+                if Sys.is_file_url(url) {
+                    if Sys.path(url) is .Some(p) {
+                        Sys.add(q, p)
+                        queued += 1u64
+                    }
+                }
+            }
+        }
+    }
+    queued
+}
+
+/// `-[UiAppDelegate application:openURLs:]`: queues each file URL's path and wakes the `ui` loop.
+/// AppKit calls it on the main thread, inside the host's event pump.
+@c_fn("blood_machost_open_urls")
+pub fn open_urls_imp(this: std.ffi.Ptr<u8>, cmd: Sel, app: Option<Obj>, urls: Option<Obj>) needs { Sys } {
+    let .Some(list) = urls else { return }
+    let .Some(q) = document_queue() else { return }
+    if queue_file_paths(q, list) != 0u64 {
+        if app is .Some(target) { wake(target) }
+    }
+}
+
+/// Adds `application:openURLs:` to the host's application delegate class.
+priv fn install_documents() -> Status needs { Sys } {
+    let .Some(cls) = class_named(HOST_APP_DELEGATE) else { return .NoHost }
+    if assoc(class_obj(cls), DOCUMENT_QUEUE) is .Some(_) { return .Ready }
+    let .Some(open_urls) = sel(OPEN_URLS) else { return .Failed }
+    if std.os.target_os() == 1u8 {
+        if Sys.instance_method(cls, open_urls) != 0u64 { return .HostHandles }
+        let imp = Sys.open_urls_cb()
+        if imp.is_null() { return .Failed }
+        if queue_on(class_obj(cls), DOCUMENT_QUEUE) is .None { return .Failed }
+        let added = Sys.add_method2(cls, open_urls, imp, std.ffi.cstr_static("v@:@@"))
+        if added != 0u8 { .Ready } else { .Failed }
+    } else {
+        .Unsupported
+    }
+}
+
+/// Installs everything that goes on the host's classes: the open-document method and the
+/// file-drop methods. The answer is the open-document one's, the part that cannot be retried
+/// later (the launch documents are dispatched once).
+priv fn install_live() -> Status needs { Sys } {
+    let documents = install_documents()
+    if documents == Status.NoHost { return documents }
+    let _ = install_drops()
+    documents
+}
+
+priv fn pending_documents_live() -> u64 needs { Sys } {
+    let .Some(q) = document_queue() else { return 0u64 }
+    if std.os.target_os() == 1u8 { Sys.count(q) } else { 0u64 }
+}
+
+priv fn take_documents_live() -> Vec<str> needs { Sys } {
+    let .Some(q) = document_queue() else { return [] }
+    drain(q)
+}

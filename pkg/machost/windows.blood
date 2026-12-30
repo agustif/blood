@@ -1,0 +1,128 @@
+/// Window frames and the recent-documents list.
+///
+/// `ui.WindowInfo` reports a window's size but not where it is, so an app can restore a size
+/// and not a position. `windows` reads each host window's frame from AppKit and
+/// `set_window_frame` sets it. A host window is one whose delegate is the host's `UiWinDelegate`
+/// (panels AppKit makes itself, such as an open dialog, are left out).
+///
+/// The recent-documents list is the system's (`NSDocumentController`), which works in an app
+/// that has no `NSDocument` classes: it is what the Dock menu shows, and it survives restarts.
+namespace machost
+
+/// Whether `w` is one of the `ui` host's windows.
+priv fn is_host_window(w: Obj) -> bool needs { Sys } {
+    let .Some(want) = class_named(HOST_WIN_DELEGATE) else { return false }
+    if std.os.target_os() == 1u8 {
+        let .Some(d) = Sys.delegate(w) else { return false }
+        let .Some(have) = Sys.class_of(d) else { return false }
+        have.raw == want.raw
+    } else {
+        false
+    }
+}
+
+priv fn windows_live() -> Vec<Window> needs { Sys } {
+    let out: Vec<Window> = []
+    let .Some(application) = app() else { return out }
+    if std.os.target_os() == 1u8 {
+        let .Some(list) = Sys.windows(application) else { return out }
+        let n = Sys.count(list)
+        for i in 0..n {
+            if Sys.at(list, i) is .Some(w) {
+                if is_host_window(w) {
+                    let r = Sys.frame(w)
+                    let title = if Sys.title(w) is .Some(t) { text_of(t) } else { "" }
+                    out.push(Window {
+                        number: Sys.window_number(w),
+                        title,
+                        frame: Frame { x: r.x, y: r.y, w: r.w, h: r.h },
+                        visible: Sys.is_visible(w),
+                        key: Sys.is_key(w),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether two rectangles overlap by at least `margin` points each way.
+priv fn overlaps(a: Rect, b: Rect, margin: f64) -> bool {
+    let left = std.num.max(a.x, b.x)
+    let right = std.num.min(a.x + a.w, b.x + b.w)
+    let bottom = std.num.max(a.y, b.y)
+    let top = std.num.min(a.y + a.h, b.y + b.h)
+    right - left >= margin && top - bottom >= margin
+}
+
+/// Whether `r` shows enough of itself on some screen to be grabbed.
+priv fn on_some_screen(r: Rect) -> bool needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        let .Some(list) = Sys.screens(Sys.screen_cls()) else { return false }
+        let n = Sys.count(list)
+        for i in 0..n {
+            if Sys.at(list, i) is .Some(s) {
+                if overlaps(r, Sys.frame(s), 40.0) { return true }
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn set_window_frame_live(number: i64, frame: Frame) -> bool needs { Sys } {
+    let .Some(application) = app() else { return false }
+    let finite = frame.x.is_finite() && frame.y.is_finite() && frame.w.is_finite() && frame.h.is_finite()
+    if !finite || frame.w < 40.0 || frame.h < 40.0 { return false }
+    let r = Rect { x: frame.x, y: frame.y, w: frame.w, h: frame.h }
+    if !on_some_screen(r) { return false }
+    if std.os.target_os() == 1u8 {
+        let .Some(w) = Sys.window_numbered(application, number) else { return false }
+        if !is_host_window(w) { return false }
+        Sys.set_frame(w, move r, true)
+        true
+    } else {
+        false
+    }
+}
+
+/// The shared `NSDocumentController`, once the host's application exists.
+priv fn documents_controller() -> Option<Obj> needs { Sys } {
+    if app() is .None { return .None }
+    if std.os.target_os() == 1u8 { Sys.shared_documents(Sys.document_controller_cls()) } else { .None }
+}
+
+priv fn note_recent_live(path: str) -> bool needs { Sys } {
+    let .Some(dc) = documents_controller() else { return false }
+    let .Some(text) = ns(path) else { return false }
+    if std.os.target_os() == 1u8 {
+        let .Some(url) = Sys.file_url(Sys.url_cls(), text) else { return false }
+        Sys.note_recent_url(dc, url)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn recents_live() -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    let .Some(dc) = documents_controller() else { return out }
+    if std.os.target_os() == 1u8 {
+        let .Some(urls) = Sys.recent_urls(dc) else { return out }
+        let n = Sys.count(urls)
+        for i in 0..n {
+            if Sys.at(urls, i) is .Some(url) {
+                if Sys.is_file_url(url) {
+                    if Sys.path(url) is .Some(p) { out.push(text_of(p)) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn clear_recents_live() needs { Sys } {
+    let .Some(dc) = documents_controller() else { return }
+    if std.os.target_os() == 1u8 { Sys.clear_recent(dc, .None) }
+}

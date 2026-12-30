@@ -1,0 +1,360 @@
+/// Menu bar items.
+///
+/// The `ui` host builds a fixed menu bar (`build_native_menus` in `pkg/ui/mac/shell_mac.m`:
+/// application, Edit, View, Window) and has no call to add to it. `set_menus` adds `NSMenuItem`s
+/// to that menu bar from Blood. Every item added here carries a mark in its `tag`, so a later
+/// `set_menus` can remove exactly this package's items and leave the host's alone.
+///
+/// An item's target is one instance of a class registered from Blood (`BloodMacHost`); its
+/// action queues the item's identifier and wakes the `ui` loop. Key equivalents need nothing
+/// more: the host already offers every Command chord to each menu of the menu bar
+/// (`menu_bar_perform_key`) before it turns the chord into a key event for the app, so a chord
+/// owned by a menu item arrives as that item's identifier and not as a key.
+namespace machost
+
+/// The action selector of this package's items.
+priv const MENU_ACTION: str = "bloodMacHostMenuAction:"
+/// Keys on the state class: the target instance and the queue of chosen identifiers.
+priv const MENU_TARGET: str = "blood_machost_menu_target"
+priv const COMMAND_QUEUE: str = "blood_machost_commands"
+
+/// The mark, in bits 16..32 of an item's `tag`, on everything this package adds ("MH").
+priv const TAG_MARK: u64 = 0x4D48u64
+/// Bit 0 of a marked item's `tag`: the item is disabled.
+priv const TAG_DISABLED: u64 = 1u64
+
+/// `NSEventModifierFlag` bits.
+priv const FLAG_SHIFT: u64 = 0x20000u64
+priv const FLAG_CONTROL: u64 = 0x40000u64
+priv const FLAG_OPTION: u64 = 0x80000u64
+priv const FLAG_COMMAND: u64 = 0x100000u64
+priv const FLAG_FUNCTION: u64 = 0x800000u64
+
+priv fn Mods.mask(m: Mods) -> u64 {
+    let out = 0u64
+    if m.cmd { out = out | FLAG_COMMAND }
+    if m.shift { out = out | FLAG_SHIFT }
+    if m.opt { out = out | FLAG_OPTION }
+    if m.ctrl { out = out | FLAG_CONTROL }
+    out
+}
+
+priv fn marked(tag: i64) -> bool { ((tag.to_u64() >> 16u64) & 0xFFFFu64) == TAG_MARK }
+priv fn mark(flags: u64) -> i64 { ((TAG_MARK << 16u64) | flags).to_i64() }
+
+/// `-[BloodMacHost bloodMacHostMenuAction:]`: queues the chosen item's identifier.
+@c_fn("blood_machost_menu_action")
+pub fn menu_action_imp(this: std.ffi.Ptr<u8>, cmd: Sel, sender: Option<Obj>) needs { Sys } {
+    let .Some(item) = sender else { return }
+    let .Some(q) = state_queue(COMMAND_QUEUE) else { return }
+    if std.os.target_os() == 1u8 {
+        let .Some(id) = Sys.represented(item) else { return }
+        if !Sys.is_kind(id, Sys.string_cls()) { return }
+        Sys.add(q, id)
+        if app() is .Some(target) { wake(target) }
+    }
+}
+
+/// `-[BloodMacHost validateMenuItem:]`: AppKit asks before showing an item and before running
+/// its key equivalent.
+@c_fn("blood_machost_validate_item")
+pub fn validate_item_imp(this: std.ffi.Ptr<u8>, cmd: Sel, item: Option<Obj>) -> bool needs { Sys } {
+    let .Some(it) = item else { return false }
+    if std.os.target_os() == 1u8 {
+        (Sys.tag(it).to_u64() & TAG_DISABLED) == 0u64
+    } else {
+        false
+    }
+}
+
+/// The one target object of this package's items, made on first use and kept by the state class.
+priv fn menu_target() -> Option<Obj> needs { Sys } {
+    let .Some(cls) = state_class() else { return .None }
+    if assoc(class_obj(cls), MENU_TARGET) is .Some(t) { return .Some(t) }
+    if std.os.target_os() == 1u8 {
+        let .Some(t) = Sys.new_obj(cls) else { return .None }
+        let kept = set_assoc(class_obj(cls), MENU_TARGET, t)
+        Sys.release(t)
+        if kept { .Some(t) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Removes every marked item from `menu` and, recursively, from the unmarked submenus it keeps.
+priv fn strip(menu: Obj) needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        let n = Sys.item_count(menu)
+        if n <= 0i64 { return }
+        for k in 0..n.to_u64() {
+            let i = n - 1i64 - k.to_i64()
+            if Sys.item_at(menu, i) is .Some(it) {
+                if marked(Sys.tag(it)) {
+                    Sys.remove_item_at(menu, i)
+                } else if Sys.submenu(it) is .Some(sub) {
+                    strip(sub)
+                }
+            }
+        }
+    }
+}
+
+/// Sets the key equivalent's modifier keys on `item` when it has a key.
+priv fn apply_key(item: Obj, key: str, mods: Mods) needs { Sys } {
+    if key.is_empty() { return }
+    if std.os.target_os() == 1u8 { Sys.set_key_mask(item, mods.mask()) }
+}
+
+/// A new, empty, retained `NSMenu` titled `title`; the caller releases it.
+priv fn new_menu(title: Obj) -> Option<Obj> needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        let .Some(m) = Sys.new_obj(Sys.menu_cls()) else { return .None }
+        Sys.set_title(m, title)
+        .Some(m)
+    } else {
+        .None
+    }
+}
+
+/// Appends `entries` to `menu` as marked items. `false` when the runtime refused one.
+priv fn fill(menu: Obj, entries: [Entry], target: Obj) -> bool needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        let .Some(action) = sel(MENU_ACTION) else { return false }
+        let .Some(empty) = ns("") else { return false }
+        for e in entries {
+            match e {
+                Entry.Item { id, title, key, mods } => {
+                    let .Some(t) = ns(title) else { return false }
+                    let .Some(k) = ns(key) else { return false }
+                    let .Some(ident) = ns(id) else { return false }
+                    let .Some(item) = Sys.add_item_titled(menu, t, .Some(action), k) else { return false }
+                    Sys.set_target(item, target)
+                    Sys.set_represented(item, ident)
+                    Sys.set_tag(item, mark(0u64))
+                    apply_key(item, key, mods)
+                }
+                Entry.Native { title, selector, key, mods } => {
+                    let .Some(t) = ns(title) else { return false }
+                    let .Some(k) = ns(key) else { return false }
+                    let .Some(act) = sel(selector) else { return false }
+                    let .Some(item) = Sys.add_item_titled(menu, t, .Some(act), k) else { return false }
+                    Sys.set_tag(item, mark(0u64))
+                    apply_key(item, key, mods)
+                }
+                Entry.Separator => {
+                    let .Some(item) = Sys.separator_item(Sys.menu_item_cls()) else { return false }
+                    Sys.set_tag(item, mark(0u64))
+                    Sys.add_item(menu, item)
+                }
+                Entry.Submenu { menu: child } => {
+                    let .Some(t) = ns(child.title) else { return false }
+                    let .Some(item) = Sys.add_item_titled(menu, t, .None, empty) else { return false }
+                    Sys.set_tag(item, mark(0u64))
+                    let .Some(sub) = new_menu(t) else { return false }
+                    let ok = fill(sub, child.entries, target)
+                    Sys.set_submenu(item, sub)
+                    Sys.release(sub)
+                    if !ok { return false }
+                }
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// The menu bar's own (unmarked) menu titled `title`.
+priv fn bar_menu_titled(bar: Obj, title: Obj) -> Option<Obj> needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        let n = Sys.item_count(bar)
+        if n <= 0i64 { return .None }
+        for k in 0..n.to_u64() {
+            if Sys.item_at(bar, k.to_i64()) is .Some(it) {
+                if !marked(Sys.tag(it)) {
+                    if Sys.submenu(it) is .Some(sub) {
+                        if Sys.title(sub) is .Some(have) {
+                            if Sys.string_eq(have, title) { return .Some(sub) }
+                        }
+                    }
+                }
+            }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+priv fn set_menus_live(menus: Vec<Menu>) -> Status needs { Sys } {
+    if class_named(HOST_APP_DELEGATE) is .None { return .NoHost }
+    let .Some(application) = app() else { return .NotReady }
+    if std.os.target_os() == 1u8 {
+        let .Some(bar) = Sys.main_menu(application) else { return .NotReady }
+        let .Some(target) = menu_target() else { return .Failed }
+        let .Some(empty) = ns("") else { return .Failed }
+        strip(bar)
+        let added = 0i64
+        for m in menus {
+            let .Some(title) = ns(m.title) else { return .Failed }
+            if bar_menu_titled(bar, title) is .Some(existing) {
+                if !m.entries.is_empty() {
+                    let .Some(line) = Sys.separator_item(Sys.menu_item_cls()) else { return .Failed }
+                    Sys.set_tag(line, mark(0u64))
+                    Sys.add_item(existing, line)
+                    if !fill(existing, m.entries, target) { return .Failed }
+                }
+            } else {
+                // After the application menu, in the order given.
+                let .Some(top) = Sys.insert_item_titled(bar, title, .None, empty, 1i64 + added) else { return .Failed }
+                Sys.set_tag(top, mark(0u64))
+                let .Some(sub) = new_menu(title) else { return .Failed }
+                let ok = fill(sub, m.entries, target)
+                Sys.set_submenu(top, sub)
+                Sys.release(sub)
+                if !ok { return .Failed }
+                added += 1i64
+            }
+        }
+        .Ready
+    } else {
+        .Unsupported
+    }
+}
+
+priv fn take_commands_live() -> Vec<str> needs { Sys } {
+    if class_named(STATE_CLASS) is .None { return [] }
+    let .Some(q) = state_queue(COMMAND_QUEUE) else { return [] }
+    drain(q)
+}
+
+/// The marked item under `menu` whose identifier is the `NSString` `id`.
+priv fn find_item(menu: Obj, id: Obj) -> Option<Obj> needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        let n = Sys.item_count(menu)
+        if n <= 0i64 { return .None }
+        for k in 0..n.to_u64() {
+            if Sys.item_at(menu, k.to_i64()) is .Some(it) {
+                if marked(Sys.tag(it)) {
+                    if Sys.represented(it) is .Some(have) {
+                        if Sys.is_kind(have, Sys.string_cls()) {
+                            if Sys.string_eq(have, id) { return .Some(it) }
+                        }
+                    }
+                }
+                if Sys.submenu(it) is .Some(sub) {
+                    if find_item(sub, id) is .Some(found) { return .Some(found) }
+                }
+            }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+/// The item `id` anywhere in the menu bar.
+priv fn item_named(id: str) -> Option<Obj> needs { Sys } {
+    let .Some(application) = app() else { return .None }
+    let .Some(ident) = ns(id) else { return .None }
+    if std.os.target_os() == 1u8 {
+        let .Some(bar) = Sys.main_menu(application) else { return .None }
+        find_item(bar, ident)
+    } else {
+        .None
+    }
+}
+
+priv fn set_item_enabled_live(id: str, on: bool) -> bool needs { Sys } {
+    let .Some(item) = item_named(id) else { return false }
+    if std.os.target_os() == 1u8 {
+        Sys.set_tag(item, mark(if on { 0u64 } else { TAG_DISABLED }))
+        true
+    } else {
+        false
+    }
+}
+
+priv fn set_item_checked_live(id: str, on: bool) -> bool needs { Sys } {
+    let .Some(item) = item_named(id) else { return false }
+    if std.os.target_os() == 1u8 {
+        Sys.set_state(item, if on { 1i64 } else { 0i64 })
+        true
+    } else {
+        false
+    }
+}
+
+priv fn choose_item_live(id: str) -> bool needs { Sys } {
+    let .Some(item) = item_named(id) else { return false }
+    if std.os.target_os() == 1u8 {
+        if (Sys.tag(item).to_u64() & TAG_DISABLED) != 0u64 { return false }
+        let .Some(menu) = Sys.menu_of(item) else { return false }
+        let at = Sys.index_of_item(menu, item)
+        if at < 0i64 { return false }
+        Sys.perform_item(menu, at)
+        true
+    } else {
+        false
+    }
+}
+
+/// `mask` and the key `key` as `cmd+shift+s`; empty when there is no key.
+priv fn keys_text(mask: u64, key: str) -> str {
+    if key.is_empty() { return "" }
+    let out = ""
+    if (mask & FLAG_FUNCTION) != 0u64 { out.push("fn+") }
+    if (mask & FLAG_CONTROL) != 0u64 { out.push("ctrl+") }
+    if (mask & FLAG_OPTION) != 0u64 { out.push("opt+") }
+    if (mask & FLAG_SHIFT) != 0u64 { out.push("shift+") }
+    if (mask & FLAG_COMMAND) != 0u64 { out.push("cmd+") }
+    out.push(key)
+    out
+}
+
+/// Appends the lines of `menu`'s entries to `out`, indented for `depth`.
+priv fn describe(menu: Obj, depth: u64, mut out: Vec<str>) needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        let pad = ""
+        for _ in 0..depth { pad.push("  ") }
+        let n = Sys.item_count(menu)
+        if n <= 0i64 { return }
+        for k in 0..n.to_u64() {
+            if Sys.item_at(menu, k.to_i64()) is .Some(it) {
+                let title = if Sys.title(it) is .Some(t) { text_of(t) } else { "" }
+                if Sys.is_separator(it) {
+                    out.push("${pad}-")
+                } else if Sys.submenu(it) is .Some(sub) {
+                    // A menu bar entry shows its submenu's title, not its own.
+                    let shown = if Sys.title(sub) is .Some(t) { text_of(t) } else { title.clone() }
+                    out.push("${pad}${shown}")
+                    describe(sub, depth + 1u64, mut out)
+                } else {
+                    let key = if Sys.key_equivalent(it) is .Some(kq) { text_of(kq) } else { "" }
+                    let what = ""
+                    if marked(Sys.tag(it)) {
+                        if Sys.represented(it) is .Some(id) {
+                            if Sys.is_kind(id, Sys.string_cls()) { what = text_of(id) }
+                        }
+                    }
+                    if what.is_empty() {
+                        if Sys.action(it) is .Some(act) {
+                            if Sys.sel_name(act) is .Some(name) { what = name.to_str() ?? "" }
+                        }
+                    }
+                    out.push("${pad}${title}|${keys_text(Sys.key_mask(it), key)}|${what}")
+                }
+            }
+        }
+    }
+}
+
+priv fn menu_bar_live() -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    let .Some(application) = app() else { return out }
+    if std.os.target_os() == 1u8 {
+        let .Some(bar) = Sys.main_menu(application) else { return out }
+        describe(bar, 0u64, mut out)
+    }
+    out
+}

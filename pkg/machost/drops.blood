@@ -1,0 +1,178 @@
+/// Files dropped on a window.
+///
+/// An `NSWindow` that is registered for dragged types and does not handle the drag itself
+/// forwards the `NSDraggingDestination` messages to its delegate. The `ui` host's window
+/// delegate class (`UiWinDelegate`, `pkg/ui/mac/shell_mac.m`) implements none of them and its
+/// windows register for nothing. `install` adds `draggingEntered:` and `performDragOperation:`
+/// to that class; `accept_drops` registers each host window for file URLs.
+namespace machost
+
+priv const DRAG_ENTERED: str = "draggingEntered:"
+priv const PERFORM_DRAG: str = "performDragOperation:"
+/// Key on the window delegate class: the queue, as alternating window title and path.
+priv const DROP_QUEUE: str = "blood_machost_drops"
+/// Key on a window: set once it is registered for dragged types.
+priv const DROP_REGISTERED: str = "blood_machost_drop_registered"
+/// Key on a pasteboard made by `simulate_drop`: the title of the window it stands for.
+priv const DROP_WINDOW: str = "blood_machost_drop_window"
+/// `NSPasteboardTypeFileURL`.
+priv const TYPE_FILE_URL: str = "public.file-url"
+/// `NSDragOperationCopy`.
+priv const DRAG_COPY: u64 = 1u64
+
+priv fn drop_queue() -> Option<Obj> needs { Sys } {
+    let .Some(cls) = class_named(HOST_WIN_DELEGATE) else { return .None }
+    assoc(class_obj(cls), DROP_QUEUE)
+}
+
+/// `-[UiWinDelegate draggingEntered:]`: the window is only registered for file URLs, so every
+/// drag that gets here carries files; show the copy cursor.
+@c_fn("blood_machost_drag_entered")
+pub fn drag_entered_imp(this: std.ffi.Ptr<u8>, cmd: Sel, info: Option<Obj>) -> u64 needs { Sys } {
+    if drop_queue() is .Some(_) { DRAG_COPY } else { 0u64 }
+}
+
+/// The pasteboard and window title of a drag. `info` is AppKit's `NSDraggingInfo`, or a
+/// pasteboard handed over directly by `simulate_drop`.
+priv fn drag_source(info: Obj) -> Option<(Obj, Obj)> needs { Sys } {
+    let .Some(empty) = ns("") else { return .None }
+    let .Some(get_pb) = sel("draggingPasteboard") else { return .None }
+    let .Some(get_win) = sel("draggingDestinationWindow") else { return .None }
+    if std.os.target_os() == 1u8 {
+        if Sys.responds(info, get_pb) {
+            let .Some(pb) = Sys.dragging_pasteboard(info) else { return .None }
+            let title = empty
+            if Sys.responds(info, get_win) {
+                if Sys.dragging_window(info) is .Some(w) {
+                    if Sys.title(w) is .Some(t) { title = t }
+                }
+            }
+            .Some((pb, title))
+        } else if Sys.is_kind(info, Sys.pasteboard_cls()) {
+            .Some((info, assoc(info, DROP_WINDOW) ?? empty))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// `-[UiWinDelegate performDragOperation:]`: queues each dropped file's path and wakes the loop.
+@c_fn("blood_machost_perform_drag")
+pub fn perform_drag_imp(this: std.ffi.Ptr<u8>, cmd: Sel, info: Option<Obj>) -> bool needs { Sys } {
+    let .Some(drag) = info else { return false }
+    let .Some(q) = drop_queue() else { return false }
+    let .Some(src) = drag_source(drag) else { return false }
+    if std.os.target_os() == 1u8 {
+        let .Some(classes) = Sys.array_with(Sys.array_cls(), class_obj(Sys.url_cls())) else { return false }
+        let .Some(urls) = Sys.read_objects(src.0, classes, .None) else { return false }
+        let n = Sys.count(urls)
+        let queued = false
+        for i in 0..n {
+            if Sys.at(urls, i) is .Some(url) {
+                if Sys.is_file_url(url) {
+                    if Sys.path(url) is .Some(p) {
+                        Sys.add(q, src.1)
+                        Sys.add(q, p)
+                        queued = true
+                    }
+                }
+            }
+        }
+        if queued {
+            if app() is .Some(target) { wake(target) }
+        }
+        queued
+    } else {
+        false
+    }
+}
+
+/// Adds the two dragging-destination methods to the host's window delegate class.
+priv fn install_drops() -> Status needs { Sys } {
+    let .Some(cls) = class_named(HOST_WIN_DELEGATE) else { return .NoHost }
+    if assoc(class_obj(cls), DROP_QUEUE) is .Some(_) { return .Ready }
+    let .Some(entered) = sel(DRAG_ENTERED) else { return .Failed }
+    let .Some(perform) = sel(PERFORM_DRAG) else { return .Failed }
+    if std.os.target_os() == 1u8 {
+        if Sys.instance_method(cls, perform) != 0u64 { return .HostHandles }
+        if queue_on(class_obj(cls), DROP_QUEUE) is .None { return .Failed }
+        let a = Sys.add_method1_word(cls, entered, Sys.drag_entered_cb(), std.ffi.cstr_static("Q@:@"))
+        let b = Sys.add_method1_bool(cls, perform, Sys.perform_drag_cb(), std.ffi.cstr_static("B@:@"))
+        if a != 0u8 && b != 0u8 { .Ready } else { .Failed }
+    } else {
+        .Unsupported
+    }
+}
+
+priv fn accept_drops_live() -> u64 needs { Sys } {
+    if drop_queue() is .None { return 0u64 }
+    let .Some(application) = app() else { return 0u64 }
+    let fresh = 0u64
+    if std.os.target_os() == 1u8 {
+        let .Some(list) = Sys.windows(application) else { return 0u64 }
+        let n = Sys.count(list)
+        for i in 0..n {
+            if Sys.at(list, i) is .Some(w) {
+                if is_host_window(w) && assoc(w, DROP_REGISTERED) is .None {
+                    let .Some(kind) = ns(TYPE_FILE_URL) else { return fresh }
+                    let .Some(types) = Sys.array_with(Sys.array_cls(), kind) else { return fresh }
+                    Sys.register_dragged(w, types)
+                    if set_assoc(w, DROP_REGISTERED, types) { fresh += 1u64 }
+                }
+            }
+        }
+    }
+    fresh
+}
+
+priv fn take_drops_live() -> Vec<Drop> needs { Sys } {
+    let out: Vec<Drop> = []
+    let .Some(q) = drop_queue() else { return out }
+    let flat = drain(q)
+    let n = flat.len() / 2u64
+    for i in 0..n {
+        out.push(Drop { window: flat[i * 2u64].clone(), path: flat[i * 2u64 + 1u64].clone() })
+    }
+    out
+}
+
+/// The first host window registered for drops.
+priv fn first_drop_window() -> Option<Obj> needs { Sys } {
+    let .Some(application) = app() else { return .None }
+    if std.os.target_os() == 1u8 {
+        let .Some(list) = Sys.windows(application) else { return .None }
+        let n = Sys.count(list)
+        for i in 0..n {
+            if Sys.at(list, i) is .Some(w) {
+                if is_host_window(w) && assoc(w, DROP_REGISTERED) is .Some(_) { return .Some(w) }
+            }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+priv fn simulate_drop_live(paths: Vec<str>) -> bool needs { Sys } {
+    let .Some(w) = first_drop_window() else { return false }
+    if std.os.target_os() == 1u8 {
+        let .Some(target) = Sys.delegate(w) else { return false }
+        let .Some(urls) = Sys.new_obj(Sys.mutable_array_cls()) else { return false }
+        defer Sys.release(urls)
+        for p in paths {
+            let .Some(text) = ns(p) else { return false }
+            let .Some(url) = Sys.file_url(Sys.url_cls(), text) else { return false }
+            Sys.add(urls, url)
+        }
+        let .Some(pb) = Sys.unique_pasteboard(Sys.pasteboard_cls()) else { return false }
+        defer Sys.release_globally(pb)
+        let _ = Sys.clear_contents(pb)
+        if !Sys.write_objects(pb, urls) { return false }
+        if Sys.title(w) is .Some(t) { let _ = set_assoc(pb, DROP_WINDOW, t) }
+        Sys.send_perform_drag(target, pb)
+    } else {
+        false
+    }
+}

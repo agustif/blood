@@ -1,242 +1,269 @@
-/// Open-document requests for desktop `ui` apps.
+/// macOS desktop integration for `ui` apps that the `ui` host does not have yet, in pure Blood
+/// over the Objective-C runtime (no C or Objective-C source), and a no-op on other systems:
 ///
-/// macOS asks an application to open documents with an Apple event that AppKit turns into
-/// `-[NSApplicationDelegate application:openURLs:]`. The `ui` host's delegate class
-/// (`UiAppDelegate`, `pkg/ui/mac/shell_mac.m`) does not implement it, so the paths never
-/// reach the app. `install` adds that method to the host's delegate
-/// class through the Objective-C runtime, from Blood; the method queues the file paths, and
-/// `take` hands them to the app.
+/// - **Open-document requests**: the file paths Finder / Launch Services asks the app to open
+///   (double-click, "Open With", `open -a App file`, files dropped on the Dock icon).
+/// - **Menu bar items**: your own menus (File, ...) and additions to the host's Edit, View and
+///   Window menus; choosing an item, by mouse or key equivalent, hands the app its identifier.
+/// - **Files dropped on a window**, as paths.
+/// - **Window frames**: read back position and size, and set them.
+/// - **Recent documents**: the system list behind the Dock menu, readable for an Open Recent menu.
 ///
-/// Everything here runs on the main thread: AppKit calls the delegate there, and the `ui` loop
-/// that calls `install`, `pending` and `take` is the main thread. The queue is an
-/// `NSMutableArray` owned by the Objective-C runtime (an associated object of the delegate
-/// class), so the package keeps no Blood global and needs no lock. Called off the main thread,
-/// `install` answers `Installed.OffMainThread` and `pending` / `take` answer nothing.
+/// The package depends on nothing and is not in the `ui.` namespace, so an app can take `ui`
+/// from the official release and this package from anywhere. It finds the `ui` host by its
+/// Objective-C class names at run time.
+///
+/// Everything runs on the main thread: AppKit calls delegates and menu targets there, and the
+/// `ui` loop that calls these functions is the main thread. Queues are `NSMutableArray`s owned
+/// by the Objective-C runtime (associated objects), so the package keeps no Blood global and
+/// needs no lock. Off the main thread every call answers nothing.
 namespace machost
 
-/// What `install` did.
+/// What an installing or applying call did.
 @derive(Copy, Eq, Show)
-pub enum Installed {
-    /// The handler is in place (now or from an earlier call).
+pub enum Status {
+    /// Done (now or by an earlier call).
     Ready,
-    /// Not macOS: there is nothing to install and `take` always answers no paths.
+    /// The `ui` host has not created the application yet; it does when the first window opens.
+    /// Call again on a later turn.
+    NotReady,
+    /// Not macOS: nothing to do; every `take_*` answers nothing.
     Unsupported,
-    /// The program does not link the `ui` macOS host (its delegate class is absent).
+    /// The program does not link the `ui` macOS host (its delegate classes are absent).
     NoHost,
-    /// The host's delegate class already implements `application:openURLs:` itself.
+    /// The host already implements this itself; nothing was changed.
     HostHandles,
     /// Called off the main thread.
     OffMainThread,
-    /// The Objective-C runtime refused the queue or the method.
+    /// The Objective-C runtime refused.
     Failed,
 }
 
-/// The `ui` macOS host's application delegate class.
-priv const HOST_DELEGATE: str = "UiAppDelegate"
-/// The delegate method AppKit calls with the documents to open.
-priv const OPEN_URLS: str = "application:openURLs:"
-/// Never sent; its unique selector address keys the queue on the delegate class.
-priv const QUEUE_KEY: str = "blood_machost_queue"
-
-/// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`.
-priv const ASSOC_RETAIN: u64 = 1u64
-/// `NSEventTypeApplicationDefined`, the host's own wake sentinel (`post_wakeup_event`).
-priv const EVENT_APPLICATION_DEFINED: u64 = 15u64
-
-/// An Objective-C class (`Class`).
-@derive(Copy)
-@repr(transparent) priv struct Class { priv raw: u64 }
-/// An Objective-C selector (`SEL`).
-@derive(Copy)
-@repr(transparent) priv struct Sel { priv raw: u64 }
-/// `NSPoint` (`CGPoint` on 64-bit Darwin), passed by value.
-@derive(Copy)
-@repr(C) priv struct Point { x: f64, y: f64 }
-/// A borrowed Objective-C object the main thread reads inside one call; never stored in Blood.
-@derive(Copy)
-@repr(transparent) priv struct Obj { priv raw: u64 }
-
-/// An autorelease pool token (`objc_autoreleasePoolPush`).
-@derive(Copy)
-@repr(transparent) priv struct Pool { priv raw: u64 }
-
-/// The Objective-C runtime and AppKit calls behind `Host.Live`. Provide it at `main` beside
-/// `Host.Live`; every operation is private to this package.
-@target(os: "macos")
-pub extern service Sys {
-    priv fn on_main() -> i32 = "pthread_main_np"
-    priv fn sel_register(name: std.ffi.CStr) -> Sel = "sel_registerName"
-    priv fn get_class(name: std.ffi.CStr) -> Option<Class> = "objc_getClass"
-    priv fn pool_push() -> Option<Pool> = "objc_autoreleasePoolPush"
-    priv fn pool_pop(pool: Pool) = "objc_autoreleasePoolPop"
-    priv fn release(obj: Obj) = "objc_release"
-    priv fn add_method(cls: Class, sel: Sel, imp: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>, Option<Obj>) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
-    priv fn instance_method(cls: Class, sel: Sel) -> u64 = "class_getInstanceMethod"
-    priv fn set_assoc(owner: Class, key: Sel, value: Obj, policy: u64) = "objc_setAssociatedObject"
-    priv fn get_assoc(owner: Class, key: Sel) -> Option<Obj> = "objc_getAssociatedObject"
-    @c_symbol("blood_machost_open_urls")
-    priv fn open_urls_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>, Option<Obj>) -> ()>
-
-    @objc_class("NSMutableArray") priv fn array_cls() -> Class
-    @objc_class("NSEvent") priv fn event_cls() -> Class
-    @objc("new") priv fn new_array(cls: Class) -> Option<Obj>
-    @objc("count") priv fn count(a: Obj) -> u64
-    @objc("objectAtIndex:") priv fn at(a: Obj, i: u64) -> Option<Obj>
-    @objc("addObject:") priv fn add(a: Obj, item: Obj)
-    @objc("removeAllObjects") priv fn clear(a: Obj)
-    @objc("isFileURL") priv fn is_file_url(url: Obj) -> bool
-    @objc("path") priv fn path(url: Obj) -> Option<Obj>
-    @objc("UTF8String") priv fn utf8(text: Obj) -> Option<std.ffi.CStr>
-    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
-    priv fn other_event(cls: Class, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, data1: i64, data2: i64) -> Option<Obj>
-    @objc("postEvent:atStart:") priv fn post_event(app: Obj, event: Obj, at_start: bool)
+/// Modifier keys of a menu key equivalent. The default is Command alone.
+@derive(Copy, Eq, Show)
+pub struct Mods {
+    cmd: bool = true
+    shift: bool = false
+    opt: bool = false
+    ctrl: bool = false
 }
 
-/// Open-document requests. `Host.Live` is the macOS implementation (a no-op elsewhere);
-/// `Host.Memory` is the test double.
+/// One entry of a menu.
+pub enum Entry {
+    /// An item that hands `id` to the app (`take_commands`) when chosen. `key` is the key
+    /// equivalent's character, lower case (`"s"`), or empty for none. AppKit drops a key
+    /// equivalent another menu bar item already has: Command-W stays with the host's
+    /// Window > Close.
+    Item { id: str, title: str, key: str, mods: Mods },
+    /// An item that sends an AppKit action down the responder chain instead, such as
+    /// `"performClose:"` or `"toggleFullScreen:"`. AppKit enables it when something responds.
+    Native { title: str, selector: str, key: str, mods: Mods },
+    /// A separator line.
+    Separator,
+    /// A nested menu.
+    Submenu { menu: Menu },
+}
+
+/// A menu: a new one in the menu bar, or additions to one the host already has when `title` is
+/// the title of that menu (`"Edit"`, `"View"`, `"Window"`).
+pub struct Menu {
+    title: str
+    entries: Vec<Entry>
+}
+
+/// An empty menu titled `title`.
+pub fn Menu.new(title: str) -> Menu { Menu { title: title.clone(), entries: [] } }
+/// Adds an item with a Command key equivalent (`key` empty for none).
+pub fn Menu.item(mut m: Menu, id: str, title: str, key: str) {
+    m.entries.push(Entry.Item { id: id.clone(), title: title.clone(), key: key.clone(), mods: Mods {} })
+}
+/// Adds an item whose key equivalent uses `mods`.
+pub fn Menu.item_mods(mut m: Menu, id: str, title: str, key: str, mods: Mods) {
+    m.entries.push(Entry.Item { id: id.clone(), title: title.clone(), key: key.clone(), mods })
+}
+/// Adds an item that sends the AppKit action `selector` down the responder chain.
+pub fn Menu.native(mut m: Menu, title: str, selector: str, key: str, mods: Mods) {
+    m.entries.push(Entry.Native { title: title.clone(), selector: selector.clone(), key: key.clone(), mods })
+}
+/// Adds a separator line.
+pub fn Menu.separator(mut m: Menu) { m.entries.push(Entry.Separator) }
+/// Adds `sub` as a nested menu.
+pub fn Menu.submenu(mut m: Menu, move sub: Menu) { m.entries.push(Entry.Submenu { menu: sub }) }
+
+/// A file dropped on a window.
+@derive(Eq, Show)
+pub struct Drop {
+    /// The title of the window it was dropped on (empty when unknown).
+    window: str
+    /// Absolute file path.
+    path: str
+}
+
+/// A window rectangle in AppKit screen coordinates: points, origin at the bottom-left corner of
+/// the main screen, `y` growing upward. `x`/`y` are the window's bottom-left corner. `ui` windows
+/// have no separate title bar, so this is also the content size.
+@derive(Copy, Eq, Show)
+pub struct Frame { x: f64, y: f64, w: f64, h: f64 }
+
+/// One window of the `ui` host.
+@derive(Show)
+pub struct Window {
+    /// The system's window number: stable while the window lives; pass it to `set_window_frame`.
+    number: i64
+    /// The window's title, which is how an app tells its windows apart.
+    title: str
+    frame: Frame
+    visible: bool
+    key: bool
+}
+
+/// macOS desktop integration. `Host.Live` is the real thing (a no-op off macOS); `Host.Memory`
+/// is the test double.
 pub service Host {
-    /// Installs the open-document handler. Call once at startup, on the main thread, before the
-    /// first window opens: the `ui` host creates `NSApplication` and its delegate when the first
-    /// window opens, and the launch documents arrive right after. Calling it again is harmless.
-    fn install() -> Installed
-    /// How many paths are waiting; `0` before `install`, off macOS, or off the main thread.
+    /// Installs the open-document and file-drop handlers on the host's delegate classes. Call
+    /// once at startup, on the main thread, before the first window opens: the `ui` host creates
+    /// `NSApplication` and its delegate when the first window opens, and the launch documents
+    /// arrive right after. Calling it again is harmless.
+    fn install() -> Status
+    /// How many open-document paths are waiting; `0` before `install` or off macOS.
     fn pending_documents() -> u64
     /// Takes the paths the app was asked to open since the last call, in arrival order: absolute
-    /// file paths, already percent-decoded. Never blocks. Empty when nothing is waiting.
+    /// file paths, already percent-decoded. Never blocks.
     fn take_documents() -> Vec<str>
+
+    /// Replaces this package's menu bar items with `menus`, leaving the host's own items alone.
+    /// A menu whose title the menu bar already has gets its entries appended after a separator;
+    /// any other becomes a new menu, placed after the application menu in the order given.
+    /// Answers `NotReady` until the first window has opened; call it after `Runner.next`.
+    fn set_menus(menus: Vec<Menu>) -> Status
+    /// Takes the identifiers of the items chosen since the last call, in order.
+    fn take_commands() -> Vec<str>
+    /// Enables or disables the item `id`; `false` when there is no such item.
+    fn set_item_enabled(id: str, on: bool) -> bool
+    /// Shows or hides the check mark of the item `id`; `false` when there is no such item.
+    fn set_item_checked(id: str, on: bool) -> bool
+    /// Chooses the item `id` as the user would: AppKit validates it and sends its action, so the
+    /// identifier arrives through `take_commands`. `false` when there is no such item or it is
+    /// disabled. For self-tests, and for running a menu command from elsewhere in the app.
+    fn choose_item(id: str) -> bool
+    /// The whole menu bar as it is now, the host's items included, one line per menu and entry,
+    /// indented two spaces per level: a menu's title; `-` for a separator; an item as
+    /// `TITLE|KEYS|WHAT`, where `KEYS` is like `shift+cmd+s` (empty for none) and `WHAT` is this
+    /// package's identifier or, for another item, its action selector. For logs and tests.
+    fn menu_bar() -> Vec<str>
+
+    /// Makes every host window opened so far accept dropped files; answers how many windows were
+    /// newly set up. Cheap; call it every turn so later windows are covered.
+    fn accept_drops() -> u64
+    /// Takes the files dropped on windows since the last call, in order.
+    fn take_drops() -> Vec<Drop>
+    /// For self-tests: delivers `paths` to the drop handler of the first window that accepts
+    /// drops, as AppKit would at the end of a drag. `false` when no window accepts drops.
+    fn simulate_drop(paths: Vec<str>) -> bool
+
+    /// The host's windows, front to back unspecified.
+    fn windows() -> Vec<Window>
+    /// Moves and resizes the window `number`. Refused (`false`) when the frame would be on no
+    /// screen, so a saved position from a display that is gone cannot hide the window.
+    fn set_window_frame(number: i64, frame: Frame) -> bool
+
+    /// Adds `path` to the system's recent-documents list for this app (Dock menu).
+    fn note_recent(path: str) -> bool
+    /// The recent-documents list, most recent first.
+    fn recents() -> Vec<str>
+    /// Empties the recent-documents list.
+    fn clear_recents()
 }
 
-/// Installs the open-document handler; see `Host.install`.
-pub fn install() -> Installed needs { Host } { Host.install() }
-/// How many paths are waiting; see `Host.pending`.
+/// Installs the open-document and file-drop handlers; see `Host.install`.
+pub fn install() -> Status needs { Host } { Host.install() }
+/// How many open-document paths are waiting; see `Host.pending_documents`.
 pub fn pending_documents() -> u64 needs { Host } { Host.pending_documents() }
-/// Takes the waiting paths; see `Host.take`.
+/// Takes the waiting open-document paths; see `Host.take_documents`.
 pub fn take_documents() -> Vec<str> needs { Host } { Host.take_documents() }
-
-// `std.os.target_os() == 1u8` is true on every Darwin target. Each function below that calls
-// `Sys` writes that test itself, with the literal: the compiler refuses a macOS-only
-// foreign symbol that is reachable in a function body on another target, it decides that per
-// function (not per call graph), and it only folds the literal form (a named constant is not
-// folded). With it, Linux, Windows and Wasm builds reference no Objective-C symbol.
-
-priv fn sel(name: str) -> Option<Sel> needs { Sys } {
-    if std.os.target_os() == 1u8 {
-        provide { std.mem.Arena } {
-            try { .Some(Sys.sel_register(std.ffi.CStr.from_str(name)?)) } catch { std.Malformed { .. } => .None }
-        }
-    } else {
-        .None
+/// Replaces this package's menu bar items; see `Host.set_menus`.
+pub fn set_menus(menus: Vec<Menu>) -> Status needs { Host } { Host.set_menus(menus) }
+/// Takes the identifiers of the chosen menu items; see `Host.take_commands`.
+pub fn take_commands() -> Vec<str> needs { Host } { Host.take_commands() }
+/// Enables or disables a menu item; see `Host.set_item_enabled`.
+pub fn set_item_enabled(id: str, on: bool) -> bool needs { Host } { Host.set_item_enabled(id, on) }
+/// Checks or unchecks a menu item; see `Host.set_item_checked`.
+pub fn set_item_checked(id: str, on: bool) -> bool needs { Host } { Host.set_item_checked(id, on) }
+/// Chooses a menu item as the user would; see `Host.choose_item`.
+pub fn choose_item(id: str) -> bool needs { Host } { Host.choose_item(id) }
+/// The whole menu bar as text; see `Host.menu_bar`.
+pub fn menu_bar() -> Vec<str> needs { Host } { Host.menu_bar() }
+/// Makes the windows opened so far accept dropped files; see `Host.accept_drops`.
+pub fn accept_drops() -> u64 needs { Host } { Host.accept_drops() }
+/// Takes the files dropped on windows; see `Host.take_drops`.
+pub fn take_drops() -> Vec<Drop> needs { Host } { Host.take_drops() }
+/// Delivers `paths` to the drop handler, for self-tests; see `Host.simulate_drop`.
+pub fn simulate_drop(paths: Vec<str>) -> bool needs { Host } { Host.simulate_drop(paths) }
+/// The host's windows; see `Host.windows`.
+pub fn windows() -> Vec<Window> needs { Host } { Host.windows() }
+/// The window titled `title`, if there is exactly that title among the host's windows.
+pub fn window_titled(title: str) -> Option<Window> needs { Host } {
+    for w in move Host.windows() {
+        if w.title == title { return .Some(w) }
     }
+    .None
 }
+/// Moves and resizes a window; see `Host.set_window_frame`.
+pub fn set_window_frame(number: i64, frame: Frame) -> bool needs { Host } { Host.set_window_frame(number, frame) }
+/// Adds `path` to the recent-documents list; see `Host.note_recent`.
+pub fn note_recent(path: str) -> bool needs { Host } { Host.note_recent(path) }
+/// The recent-documents list; see `Host.recents`.
+pub fn recents() -> Vec<str> needs { Host } { Host.recents() }
+/// Empties the recent-documents list; see `Host.clear_recents`.
+pub fn clear_recents() needs { Host } { Host.clear_recents() }
 
-priv fn host_class() -> Option<Class> needs { Sys } {
+/// Runs `body` inside an autorelease pool on the main thread; `fallback` off it or off macOS.
+/// Selectors such as `UTF8String` and the class factories hand out autoreleased objects, and the
+/// `ui` loop has no pool of its own between two event pumps.
+priv fn pooled<T>(move fallback: T, body: () -> T) -> T needs { Sys } {
     if std.os.target_os() == 1u8 {
-        provide { std.mem.Arena } {
-            try { Sys.get_class(std.ffi.CStr.from_str(HOST_DELEGATE)?) } catch { std.Malformed { .. } => .None }
-        }
-    } else {
-        .None
-    }
-}
-
-priv fn on_main() -> bool needs { Sys } {
-    if std.os.target_os() == 1u8 { Sys.on_main() != 0i32 } else { false }
-}
-
-/// The queue of pending `NSString` paths, or `None` before `install`.
-priv fn queue() -> Option<Obj> needs { Sys } {
-    let .Some(cls) = host_class() else { return .None }
-    let .Some(key) = sel(QUEUE_KEY) else { return .None }
-    if std.os.target_os() == 1u8 { Sys.get_assoc(cls, key) } else { .None }
-}
-
-/// `-[UiAppDelegate application:openURLs:]`: queues each file URL's path and wakes the `ui` loop.
-/// AppKit calls it on the main thread, inside the host's event pump.
-@c_fn("blood_machost_open_urls")
-pub fn open_urls_imp(this: std.ffi.Ptr<u8>, cmd: Sel, app: Option<Obj>, urls: Option<Obj>) needs { Sys } {
-    let .Some(list) = urls else { return }
-    let .Some(q) = queue() else { return }
-    if std.os.target_os() == 1u8 {
-        let n = Sys.count(list)
-        let queued = false
-        for i in 0..n {
-            if Sys.at(list, i) is .Some(url) {
-                if Sys.is_file_url(url) {
-                    if Sys.path(url) is .Some(p) {
-                        Sys.add(q, p)
-                        queued = true
-                    }
-                }
-            }
-        }
-        if queued { wake(app) }
-    }
-}
-
-/// Posts the host's wake sentinel (an application-defined `NSEvent`, as `post_wakeup_event` in
-/// `shell_mac.m` does) so a blocked `Runner.next` / `WindowHost.wait` returns now. Apple events
-/// are handled inside AppKit's event fetch and would not end the wait by themselves.
-priv fn wake(app: Option<Obj>) needs { Sys } {
-    let .Some(target) = app else { return }
-    if std.os.target_os() == 1u8 {
-        let ev = Sys.other_event(Sys.event_cls(), EVENT_APPLICATION_DEFINED, move Point { x: 0.0f64, y: 0.0f64 }, 0u64, 0.0, 0i64, .None, 0i16, 0i64, 0i64)
-        if ev is .Some(e) { Sys.post_event(target, e, false) }
-    }
-}
-
-priv fn install_live() -> Installed needs { Sys } {
-    if std.os.target_os() == 1u8 {
-        if Sys.on_main() == 0i32 { return .OffMainThread }
-        let .Some(cls) = host_class() else { return .NoHost }
-        let .Some(key) = sel(QUEUE_KEY) else { return .Failed }
-        if Sys.get_assoc(cls, key) is .Some(_) { return .Ready }
-        let .Some(open_urls) = sel(OPEN_URLS) else { return .Failed }
-        if Sys.instance_method(cls, open_urls) != 0u64 { return .HostHandles }
-        let imp = Sys.open_urls_cb()
-        if imp.is_null() { return .Failed }
-        let .Some(arr) = Sys.new_array(Sys.array_cls()) else { return .Failed }
-        // The class keeps the queue (retained by the association); drop the `+1` from `new`.
-        Sys.set_assoc(cls, key, arr, ASSOC_RETAIN)
-        Sys.release(arr)
-        if Sys.get_assoc(cls, key) is .None { return .Failed }
-        let added = Sys.add_method(cls, open_urls, imp, std.ffi.cstr_static("v@:@@"))
-        if added != 0u8 { .Ready } else { .Failed }
-    } else {
-        .Unsupported
-    }
-}
-
-priv fn pending_live() -> u64 needs { Sys } {
-    if !on_main() { return 0u64 }
-    let .Some(q) = queue() else { return 0u64 }
-    if std.os.target_os() == 1u8 { Sys.count(q) } else { 0u64 }
-}
-
-priv fn take_live() -> Vec<str> needs { Sys } {
-    let out: Vec<str> = []
-    if !on_main() { return out }
-    let .Some(q) = queue() else { return out }
-    if std.os.target_os() == 1u8 {
-        // `UTF8String` may autorelease its buffer; the paths are copied out before the pool pops.
+        if Sys.on_main() == 0i32 { return fallback }
         let pool = Sys.pool_push()
-        let n = Sys.count(q)
-        for i in 0..n {
-            if Sys.at(q, i) is .Some(text) {
-                if Sys.utf8(text) is .Some(c) {
-                    let p: str = c.to_str() ?? ""
-                    if !p.is_empty() { out.push(p) }
-                }
-            }
-        }
-        Sys.clear(q)
+        let out = body()
         if pool is .Some(tok) { Sys.pool_pop(tok) }
+        out
+    } else {
+        fallback
     }
-    out
 }
 
-/// The macOS implementation; off macOS every call is a no-op (`Installed.Unsupported`, no paths).
+/// Why nothing can be done here at all, if so: not macOS, or not the main thread.
+priv fn refusal() -> Option<Status> needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        if Sys.on_main() == 0i32 { .Some(Status.OffMainThread) } else { .None }
+    } else {
+        .Some(Status.Unsupported)
+    }
+}
+
+/// The macOS implementation; off macOS every call is a no-op (`Status.Unsupported`, nothing taken).
 pub layer Host.Live: Host needs { Sys } {
-    fn install() -> Installed { install_live() }
-    fn pending_documents() -> u64 { pending_live() }
-    fn take_documents() -> Vec<str> { take_live() }
+    fn install() -> Status {
+        if refusal() is .Some(why) { return why }
+        pooled(Status.Failed) { install_live() }
+    }
+    fn pending_documents() -> u64 { pooled(0u64) { pending_documents_live() } }
+    fn take_documents() -> Vec<str> { pooled([]) { take_documents_live() } }
+    fn set_menus(menus: Vec<Menu>) -> Status {
+        if refusal() is .Some(why) { return why }
+        pooled(Status.Failed) { set_menus_live(menus) }
+    }
+    fn take_commands() -> Vec<str> { pooled([]) { take_commands_live() } }
+    fn set_item_enabled(id: str, on: bool) -> bool { pooled(false) { set_item_enabled_live(id, on) } }
+    fn set_item_checked(id: str, on: bool) -> bool { pooled(false) { set_item_checked_live(id, on) } }
+    fn choose_item(id: str) -> bool { pooled(false) { choose_item_live(id) } }
+    fn menu_bar() -> Vec<str> { pooled([]) { menu_bar_live() } }
+    fn accept_drops() -> u64 { pooled(0u64) { accept_drops_live() } }
+    fn take_drops() -> Vec<Drop> { pooled([]) { take_drops_live() } }
+    fn simulate_drop(paths: Vec<str>) -> bool { pooled(false) { simulate_drop_live(paths) } }
+    fn windows() -> Vec<Window> { pooled([]) { windows_live() } }
+    fn set_window_frame(number: i64, frame: Frame) -> bool { pooled(false) { set_window_frame_live(number, frame) } }
+    fn note_recent(path: str) -> bool { pooled(false) { note_recent_live(path) } }
+    fn recents() -> Vec<str> { pooled([]) { recents_live() } }
+    fn clear_recents() { pooled(()) { clear_recents_live() } }
 }

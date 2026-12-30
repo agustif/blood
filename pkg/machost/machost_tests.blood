@@ -1,12 +1,13 @@
-/// Tests for `machost`: the in-memory double everywhere, and on macOS the live handler
-/// driven through the Objective-C runtime against a stand-in for the `ui` host's delegate class
-/// (the real one lives in `pkg/ui/mac/shell_mac.m`, which this package does not link).
+/// Tests for `machost`: the in-memory double everywhere, and on macOS the live layer driven
+/// through the Objective-C runtime against stand-ins for the `ui` host's classes (the real ones
+/// live in `pkg/ui/mac/shell_mac.m`, which this package does not link). The live test makes a
+/// real `NSApplication`, menu bar and window in the test process; none is ever shown.
 namespace machost
 
-test "Host.Memory queues paths in order and take drains them" {
+test "Host.Memory queues documents in order and take drains them" {
     provide { Host.Memory } {
         assert pending_documents() == 0u64 && take_documents().len() == 0u64
-        assert install() == Installed.Ready && MemoryCtrl.installs() == 1u64
+        assert install() == Status.Ready && MemoryCtrl.installs() == 1u64
         MemoryCtrl.open_documents(["/tmp/a.md", "/tmp/b c.txt"])
         MemoryCtrl.open_documents(["/tmp/d.md"])
         assert pending_documents() == 3u64
@@ -16,79 +17,279 @@ test "Host.Memory queues paths in order and take drains them" {
     }
 }
 
-@target(os: "macos")
-priv extern service TestCocoa {
-    @objc_class("NSObject") fn object_cls() -> Class
-    @objc_class("NSURL") fn url_cls() -> Class
-    @objc_class("NSString") fn string_cls() -> Class
-    @objc_class("NSMutableArray") fn array_cls() -> Class
-    @objc("new") fn new_obj(cls: Class) -> Option<Obj>
-    @objc("stringWithUTF8String:") fn string(cls: Class, text: std.ffi.CStr) -> Option<Obj>
-    @objc("URLWithString:") fn url(cls: Class, text: Obj) -> Option<Obj>
-    @objc("addObject:") fn add(a: Obj, item: Obj)
-    @objc("application:openURLs:") fn open_urls(delegate: Obj, app: Option<Obj>, urls: Obj)
-    fn allocate_pair(superclass: Class, name: std.ffi.CStr, extra: u64) -> Option<Class> = "objc_allocateClassPair"
-    fn register_pair(cls: Class) = "objc_registerClassPair"
-    fn release(obj: Obj) = "objc_release"
-    fn pool_push() -> Option<Pool> = "objc_autoreleasePoolPush"
-    fn pool_pop(pool: Pool) = "objc_autoreleasePoolPop"
+/// A File menu with a nested Open Recent, and one addition to the host's View menu.
+priv fn sample_menus() -> Vec<Menu> {
+    let recent = Menu.new("Open Recent")
+    recent.item("recent:/tmp/a.md", "a.md", "")
+    let file = Menu.new("File")
+    file.item("file.new", "New", "n")
+    file.item("file.open", "Open\u{2026}", "o")
+    file.submenu(move recent)
+    file.separator()
+    file.item("file.save", "Save", "s")
+    file.item_mods("file.save_as", "Save As\u{2026}", "s", Mods { shift: true })
+    file.native("Close", "performClose:", "w", Mods {})
+    let view = Menu.new("View")
+    view.item_mods("view.preview", "Toggle Preview", "p", Mods { shift: true })
+    [file, view]
 }
 
-/// An autoreleased `NSString` of `text`.
-priv fn ns_string(text: str) -> Obj needs { TestCocoa } fails { std.Malformed, std.NotFound } {
+test "Host.Memory records menus, and choose honours enabled state" {
+    provide { Host.Memory } {
+        assert !choose_item("file.save")
+        assert set_menus(sample_menus()) == Status.Ready
+        let lines = menu_bar()
+        assert std.text.join(lines, " ") == "#File file.new file.open >Open Recent recent:/tmp/a.md < - file.save file.save_as native:performClose: #View view.preview"
+        assert choose_item("file.save") && choose_item("recent:/tmp/a.md") && !choose_item("nope")
+        assert set_item_enabled("file.save", false) && !MemoryCtrl.item_enabled("file.save")
+        assert !choose_item("file.save")
+        assert set_item_enabled("file.save", true) && choose_item("file.save")
+        assert !set_item_enabled("nope", false) && !set_item_checked("nope", true)
+        assert set_item_checked("view.preview", true) && MemoryCtrl.item_checked("view.preview")
+        assert set_item_checked("view.preview", false) && !MemoryCtrl.item_checked("view.preview")
+        let got = take_commands()
+        assert std.text.join(got, " ") == "file.save recent:/tmp/a.md file.save"
+        assert take_commands().is_empty()
+    }
+}
+
+test "Host.Memory drops, windows and recents" {
+    provide { Host.Memory } {
+        assert !simulate_drop(["/tmp/x.md"]) && windows().is_empty()
+        MemoryCtrl.add_window(7i64, "notes.md", Frame { x: 10.0, y: 20.0, w: 800.0, h: 600.0 })
+        MemoryCtrl.drop_files("notes.md", ["/tmp/a.md", "/tmp/b.md"])
+        assert simulate_drop(["/tmp/c.md"])
+        let got = take_drops()
+        assert got.len() == 3u64 && got[1] == Drop { window: "notes.md", path: "/tmp/b.md" } && got[2].path == "/tmp/c.md"
+        assert take_drops().is_empty()
+
+        let .Some(w) = window_titled("notes.md") else { assert false; return }
+        assert w.number == 7i64 && w.frame == Frame { x: 10.0, y: 20.0, w: 800.0, h: 600.0 }
+        assert set_window_frame(7i64, Frame { x: 1.0, y: 2.0, w: 300.0, h: 200.0 }) && !set_window_frame(8i64, w.frame)
+        assert windows()[0].frame.w == 300.0 && window_titled("other") is .None
+
+        assert note_recent("/tmp/a.md") && note_recent("/tmp/b.md") && note_recent("/tmp/a.md")
+        assert std.text.join(recents(), " ") == "/tmp/a.md /tmp/b.md"
+        clear_recents()
+        assert recents().is_empty()
+    }
+}
+
+@target(os: "macos")
+priv extern service TestCocoa {
+    @objc_class("NSURL") fn url_cls() -> Class
+    @objc("URLWithString:") fn url(cls: Class, text: Obj) -> Option<Obj>
+    @objc("application:openURLs:") fn open_urls(delegate: Obj, app: Option<Obj>, urls: Obj)
+    @objc("setAllowsAutomaticWindowTabbing:") fn set_auto_tabbing(cls: Class, on: bool)
+    @objc("setMainMenu:") fn set_main_menu(app: Obj, menu: Obj)
+    @objc("update") fn update(menu: Obj)
+    @objc("isEnabled") fn is_enabled(item: Obj) -> bool
+    @objc("state") fn state(item: Obj) -> i64
+    @objc("alloc") fn alloc(cls: Class) -> Option<Obj>
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    fn init_window(win: Obj, move rect: Rect, style: u64, backing: u64, deferred: bool) -> Option<Obj>
+    @objc("setDelegate:") fn set_delegate(win: Obj, delegate: Obj)
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(win: Obj, on: bool)
+    @objc("registeredDraggedTypes") fn dragged_types(win: Obj) -> Option<Obj>
+    @objc("draggingEntered:") fn drag_entered(delegate: Obj, info: Option<Obj>) -> u64
+    @objc("close") fn close(win: Obj)
+}
+
+/// Registers an empty `NSObject` subclass named `name`, standing in for a host class.
+priv fn stand_in(name: str) -> Class needs { Sys } fails { std.Malformed, std.NotFound } {
     provide { std.mem.Arena } {
-        match TestCocoa.string(TestCocoa.string_cls(), std.ffi.CStr.from_str(text)?) {
-            .Some(s) => s
-            .None => fail std.NotFound {}
-        }
+        let .Some(made) = Sys.allocate_pair(Sys.object_cls(), std.ffi.CStr.from_str(name)?, 0u64) else { fail std.NotFound {} }
+        Sys.register_pair(made)
+        made
     }
 }
 
 /// Sends `application:openURLs:` to `delegate` with the URLs written in `texts` (percent-encoded,
 /// as Launch Services delivers them) plus one web URL, which the handler must skip.
-priv fn send_open(delegate: Obj, texts: [str]) needs { TestCocoa } fails { std.Malformed, std.NotFound } {
-    let .Some(urls) = TestCocoa.new_obj(TestCocoa.array_cls()) else { fail std.NotFound {} }
-    defer TestCocoa.release(urls)
+priv fn send_open(delegate: Obj, texts: [str]) needs { Sys, TestCocoa } fails { std.NotFound } {
+    let .Some(urls) = Sys.new_obj(Sys.mutable_array_cls()) else { fail std.NotFound {} }
+    defer Sys.release(urls)
     for i in 0..texts.len() {
-        let .Some(u) = TestCocoa.url(TestCocoa.url_cls(), ns_string(texts[i])?) else { fail std.NotFound {} }
-        TestCocoa.add(urls, u)
+        let .Some(text) = ns(texts[i]) else { fail std.NotFound {} }
+        let .Some(u) = TestCocoa.url(TestCocoa.url_cls(), text) else { fail std.NotFound {} }
+        Sys.add(urls, u)
     }
-    let .Some(web) = TestCocoa.url(TestCocoa.url_cls(), ns_string("https://example.com/readme.md")?) else { fail std.NotFound {} }
-    TestCocoa.add(urls, web)
+    let .Some(web_text) = ns("https://example.com/readme.md") else { fail std.NotFound {} }
+    let .Some(web) = TestCocoa.url(TestCocoa.url_cls(), web_text) else { fail std.NotFound {} }
+    Sys.add(urls, web)
     TestCocoa.open_urls(delegate, .None, urls)
 }
 
-test "Host.Live adds application:openURLs: to the host delegate class and delivers decoded file paths" {
+/// The titles of `menu`'s items, `-` for an untitled one (a separator), joined by `|`.
+priv fn titles(menu: Obj) -> str needs { Sys } {
+    let out: Vec<str> = []
+    let n = Sys.item_count(menu)
+    for k in 0..n.to_u64() {
+        if Sys.item_at(menu, k.to_i64()) is .Some(it) {
+            let t = if Sys.title(it) is .Some(s) { text_of(s) } else { "" }
+            out.push(if t.is_empty() { "-" } else { t })
+        }
+    }
+    std.text.join(out, "|")
+}
+
+/// The submenu of the menu bar item at `index`.
+priv fn bar_submenu(bar: Obj, index: i64) -> Obj needs { Sys } fails { std.NotFound } {
+    let .Some(it) = Sys.item_at(bar, index) else { fail std.NotFound {} }
+    let .Some(sub) = Sys.submenu(it) else { fail std.NotFound {} }
+    sub
+}
+
+/// A menu bar like the host's: an application menu, Edit and View, each with one item of the
+/// host's own, installed as the application's main menu.
+priv fn host_like_menu_bar(application: Obj) -> Obj needs { Sys, TestCocoa } fails { std.NotFound } {
+    let .Some(empty) = ns("") else { fail std.NotFound {} }
+    let .Some(bar) = Sys.new_obj(Sys.menu_cls()) else { fail std.NotFound {} }
+    let names = ["App", "Edit", "View"]
+    let firsts = ["Quit App", "Undo", "Enter Full Screen"]
+    for i in 0..names.len() {
+        let .Some(title) = ns(names[i]) else { fail std.NotFound {} }
+        let .Some(first) = ns(firsts[i]) else { fail std.NotFound {} }
+        let .Some(top) = Sys.add_item_titled(bar, title, .None, empty) else { fail std.NotFound {} }
+        let .Some(sub) = new_menu(title) else { fail std.NotFound {} }
+        let _ = Sys.add_item_titled(sub, first, .None, empty)
+        Sys.set_submenu(top, sub)
+        Sys.release(sub)
+    }
+    TestCocoa.set_main_menu(application, bar)
+    Sys.release(bar)
+    bar
+}
+
+test "Host.Live: documents, menus, drops and window frames against stand-in host classes" {
     if std.os.target_os() == 1u8 {
         provide { Sys, Host.Live, TestCocoa } {
             // No `ui` host in this test binary: nothing to install on, nothing pending.
-            assert install() == Installed.NoHost
+            assert install() == Status.NoHost
             assert pending_documents() == 0u64 && take_documents().len() == 0u64
+            assert set_menus(sample_menus()) == Status.NoHost
+            assert accept_drops() == 0u64 && windows().is_empty() && take_commands().is_empty()
 
-            // A stand-in delegate class under the host's name.
-            let .Some(made) = TestCocoa.allocate_pair(TestCocoa.object_cls(), std.ffi.cstr_static("UiAppDelegate"), 0u64) else { assert false; return }
-            TestCocoa.register_pair(made)
-            assert install() == Installed.Ready
-            assert install() == Installed.Ready
+            // Stand-in delegate classes under the host's names.
+            let app_delegate = stand_in("UiAppDelegate")?
+            let win_delegate = stand_in("UiWinDelegate")?
+            assert install() == Status.Ready
+            assert install() == Status.Ready
             assert pending_documents() == 0u64
 
-            let .Some(delegate) = Sys.get_class(std.ffi.cstr_static("UiAppDelegate")) else { assert false; return }
-            let .Some(pool) = TestCocoa.pool_push() else { assert false; return }
-            let .Some(inst) = TestCocoa.new_obj(delegate) else { assert false; return }
+            let .Some(pool) = Sys.pool_push() else { assert false; return }
+
+            // --- open-document requests ---
+            let .Some(inst) = Sys.new_obj(app_delegate) else { assert false; return }
             send_open(inst, ["file:///tmp/blood%20docs/a.md", "file:///tmp/blood%20docs/caf%C3%A9%20%E6%97%A5%E6%9C%AC.md"])?
             assert pending_documents() == 2u64
             send_open(inst, ["file:///tmp/third.txt"])?
-            TestCocoa.release(inst)
-            // The queue owns the paths: they survive the pool the URLs were made in.
-            TestCocoa.pool_pop(pool)
-
-            assert pending_documents() == 3u64
+            Sys.release(inst)
             let got = take_documents()
             assert got.len() == 3u64
             assert got[0] == "/tmp/blood docs/a.md"
             assert got[1] == "/tmp/blood docs/caf\u{e9} \u{65e5}\u{672c}.md"
             assert got[2] == "/tmp/third.txt"
             assert pending_documents() == 0u64 && take_documents().len() == 0u64
+
+            // --- before the host has made the application: not ready, and nothing is created ---
+            assert set_menus(sample_menus()) == Status.NotReady
+            assert windows().is_empty() && !note_recent("/tmp/a.md") && recents().is_empty()
+
+            // --- what the host does when its first window opens ---
+            let .Some(application) = Sys.shared_app(Sys.application_cls()) else { assert false; return }
+            TestCocoa.set_auto_tabbing(Sys.window_cls(), false)
+            assert set_menus(sample_menus()) == Status.NotReady
+            let bar = host_like_menu_bar(application)?
+
+            // --- menus ---
+            assert set_menus(sample_menus()) == Status.Ready
+            assert titles(bar) == "App|File|Edit|View"
+            let file = bar_submenu(bar, 1i64)?
+            assert titles(file) == "New|Open\u{2026}|Open Recent|-|Save|Save As\u{2026}|Close"
+            assert titles(bar_submenu(bar, 2i64)?) == "Undo"
+            let view = bar_submenu(bar, 3i64)?
+            assert titles(view) == "Enter Full Screen|-|Toggle Preview"
+            let .Some(save_as) = Sys.item_at(file, 5i64) else { assert false; return }
+            let .Some(key) = Sys.key_equivalent(save_as) else { assert false; return }
+            assert text_of(key) == "s" && Sys.key_mask(save_as) == (FLAG_COMMAND | FLAG_SHIFT)
+
+            // Choosing items the way AppKit does (it validates, then sends the action).
+            Sys.perform_item(file, 4i64)
+            Sys.perform_item(view, 2i64)
+            let .Some(recent_item) = Sys.item_at(file, 2i64) else { assert false; return }
+            let .Some(recent) = Sys.submenu(recent_item) else { assert false; return }
+            Sys.perform_item(recent, 0i64)
+            assert std.text.join(take_commands(), " ") == "file.save view.preview recent:/tmp/a.md"
+            assert take_commands().is_empty()
+
+            assert std.text.join(menu_bar(), "\n") == "App\n  Quit App||\nFile\n  New|cmd+n|file.new\n  Open\u{2026}|cmd+o|file.open\n  Open Recent\n    a.md||recent:/tmp/a.md\n  -\n  Save|cmd+s|file.save\n  Save As\u{2026}|shift+cmd+s|file.save_as\n  Close|cmd+w|performClose:\nEdit\n  Undo||\nView\n  Enter Full Screen||\n  -\n  Toggle Preview|shift+cmd+p|view.preview"
+            assert choose_item("file.open") && !choose_item("nope")
+            assert std.text.join(take_commands(), " ") == "file.open"
+
+            // A disabled item is not chosen; re-enabled, it is.
+            let .Some(save) = Sys.item_at(file, 4i64) else { assert false; return }
+            assert set_item_enabled("file.save", false) && !set_item_enabled("nope", false)
+            TestCocoa.update(file)
+            assert !TestCocoa.is_enabled(save)
+            Sys.perform_item(file, 4i64)
+            assert !choose_item("file.save") && take_commands().is_empty()
+            assert set_item_enabled("file.save", true)
+            TestCocoa.update(file)
+            assert TestCocoa.is_enabled(save)
+            Sys.perform_item(file, 4i64)
+            assert std.text.join(take_commands(), " ") == "file.save"
+            let .Some(preview) = Sys.item_at(view, 2i64) else { assert false; return }
+            assert set_item_checked("view.preview", true) && TestCocoa.state(preview) == 1i64
+            assert set_item_checked("recent:/tmp/a.md", true) && TestCocoa.state(preview) == 1i64
+
+            // Setting menus again replaces this package's items and keeps the host's.
+            let again = Menu.new("File")
+            again.item("file.only", "Only", "")
+            assert set_menus([again]) == Status.Ready
+            assert titles(bar) == "App|File|Edit|View"
+            assert titles(bar_submenu(bar, 1i64)?) == "Only" && titles(bar_submenu(bar, 3i64)?) == "Enter Full Screen"
+            let none: Vec<Menu> = []
+            assert set_menus(none) == Status.Ready
+            assert titles(bar) == "App|Edit|View"
+
+            // --- windows and drops ---
+            let .Some(raw) = TestCocoa.alloc(Sys.window_cls()) else { assert false; return }
+            let .Some(win) = TestCocoa.init_window(raw, move Rect { x: 120.0, y: 140.0, w: 640.0, h: 480.0 }, 0u64, 2u64, false) else { assert false; return }
+            TestCocoa.set_released_when_closed(win, false)
+            let .Some(title) = ns("notes.md") else { assert false; return }
+            Sys.set_title(win, title)
+            assert windows().is_empty()
+            let .Some(wd) = Sys.new_obj(win_delegate) else { assert false; return }
+            TestCocoa.set_delegate(win, wd)
+
+            let seen = windows()
+            assert seen.len() == 1u64 && seen[0].title == "notes.md" && !seen[0].visible
+            assert seen[0].frame == Frame { x: 120.0, y: 140.0, w: 640.0, h: 480.0 }
+            assert set_window_frame(seen[0].number, Frame { x: 200.0, y: 220.0, w: 500.0, h: 400.0 })
+            let .Some(moved) = window_titled("notes.md") else { assert false; return }
+            assert moved.frame == Frame { x: 200.0, y: 220.0, w: 500.0, h: 400.0 }
+            assert !set_window_frame(seen[0].number, Frame { x: 900000.0, y: 900000.0, w: 500.0, h: 400.0 })
+            assert !set_window_frame(seen[0].number + 1000i64, moved.frame)
+
+            assert !simulate_drop(["/tmp/x.md"])
+            let fresh = accept_drops()
+            assert fresh == 1u64 && accept_drops() == 0u64
+            let .Some(types) = TestCocoa.dragged_types(win) else { assert false; return }
+            let .Some(kind) = Sys.at(types, 0u64) else { assert false; return }
+            assert Sys.count(types) == 1u64 && text_of(kind) == "public.file-url"
+            assert TestCocoa.drag_entered(wd, .None) == 1u64
+            assert simulate_drop(["/tmp/blood docs/a.md", "/tmp/caf\u{e9}.md"])
+            let drops = take_drops()
+            assert drops.len() == 2u64
+            assert drops[0] == Drop { window: "notes.md", path: "/tmp/blood docs/a.md" }
+            // A pasteboard hands file names over decomposed (NFD), as Launch Services does.
+            assert drops[1].path == "/tmp/cafe\u{301}.md" && take_drops().is_empty()
+
+            TestCocoa.close(win)
+            Sys.release(wd)
+            Sys.release(win)
+            Sys.pool_pop(pool)
         }
     }
 }

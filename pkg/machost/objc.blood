@@ -1,0 +1,317 @@
+/// The Objective-C runtime and AppKit calls behind `Host.Live`, and the small helpers every
+/// feature shares. Nothing here is public except the `Sys` service name, which `main` provides.
+///
+/// Why this package binds the runtime itself instead of depending on `objc`: as a fetched
+/// dependency `objc` fails a bare `blood check` (its `std.Unsafe` helpers, see
+/// `pkg/objc/README.md`), and this package must stay usable from a plain `.Git` dependency.
+namespace machost
+
+/// An Objective-C class (`Class`).
+@derive(Copy)
+@repr(transparent) priv struct Class { priv raw: u64 }
+/// An Objective-C selector (`SEL`).
+@derive(Copy)
+@repr(transparent) priv struct Sel { priv raw: u64 }
+/// A borrowed Objective-C object the main thread reads inside one call; never stored in Blood.
+@derive(Copy)
+@repr(transparent) priv struct Obj { priv raw: u64 }
+/// An autorelease pool token (`objc_autoreleasePoolPush`).
+@derive(Copy)
+@repr(transparent) priv struct Pool { priv raw: u64 }
+/// `NSPoint` (`CGPoint` on 64-bit Darwin), passed by value.
+@derive(Copy)
+@repr(C) priv struct Point { x: f64, y: f64 }
+/// `NSRect` (`CGRect` on 64-bit Darwin), passed and returned by value.
+@derive(Copy)
+@repr(C) priv struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+/// The `ui` macOS host's application delegate class (`pkg/ui/mac/shell_mac.m`).
+priv const HOST_APP_DELEGATE: str = "UiAppDelegate"
+/// The `ui` macOS host's window delegate class.
+priv const HOST_WIN_DELEGATE: str = "UiWinDelegate"
+/// The class this package registers to own its menu target and its queues.
+priv const STATE_CLASS: str = "BloodMacHost"
+
+/// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`.
+priv const ASSOC_RETAIN: u64 = 1u64
+/// `NSEventTypeApplicationDefined`, the host's own wake sentinel (`post_wakeup_event`).
+priv const EVENT_APPLICATION_DEFINED: u64 = 15u64
+
+
+/// The Objective-C runtime and AppKit calls behind `Host.Live`. Provide it at `main` beside
+/// `Host.Live`; every operation is private to this package.
+@target(os: "macos")
+pub extern service Sys {
+    priv fn on_main() -> i32 = "pthread_main_np"
+    priv fn sel_register(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    priv fn get_class(name: std.ffi.CStr) -> Option<Class> = "objc_getClass"
+    priv fn class_of(obj: Obj) -> Option<Class> = "object_getClass"
+    priv fn allocate_pair(superclass: Class, name: std.ffi.CStr, extra: u64) -> Option<Class> = "objc_allocateClassPair"
+    priv fn register_pair(cls: Class) = "objc_registerClassPair"
+    priv fn pool_push() -> Option<Pool> = "objc_autoreleasePoolPush"
+    priv fn pool_pop(pool: Pool) = "objc_autoreleasePoolPop"
+    priv fn release(obj: Obj) = "objc_release"
+    priv fn add_method2(cls: Class, sel: Sel, imp: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>, Option<Obj>) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    priv fn add_method1(cls: Class, sel: Sel, imp: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    priv fn add_method1_bool(cls: Class, sel: Sel, imp: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>) -> bool>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    priv fn add_method1_word(cls: Class, sel: Sel, imp: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>) -> u64>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    priv fn instance_method(cls: Class, sel: Sel) -> u64 = "class_getInstanceMethod"
+    priv fn set_assoc(owner: Obj, key: Sel, value: Obj, policy: u64) = "objc_setAssociatedObject"
+    priv fn get_assoc(owner: Obj, key: Sel) -> Option<Obj> = "objc_getAssociatedObject"
+    priv fn sel_name(sel: Sel) -> Option<std.ffi.CStr> = "sel_getName"
+
+    @c_symbol("blood_machost_open_urls") priv fn open_urls_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>, Option<Obj>) -> ()>
+    @c_symbol("blood_machost_menu_action") priv fn menu_action_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>) -> ()>
+    @c_symbol("blood_machost_validate_item") priv fn validate_item_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>) -> bool>
+    @c_symbol("blood_machost_drag_entered") priv fn drag_entered_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>) -> u64>
+    @c_symbol("blood_machost_perform_drag") priv fn perform_drag_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Sel, Option<Obj>) -> bool>
+
+    @objc_class("NSObject") priv fn object_cls() -> Class
+    @objc_class("NSMutableArray") priv fn mutable_array_cls() -> Class
+    @objc_class("NSArray") priv fn array_cls() -> Class
+    @objc_class("NSString") priv fn string_cls() -> Class
+    @objc_class("NSURL") priv fn url_cls() -> Class
+    @objc_class("NSEvent") priv fn event_cls() -> Class
+    @objc_class("NSApplication") priv fn application_cls() -> Class
+    @objc_class("NSWindow") priv fn window_cls() -> Class
+    @objc_class("NSScreen") priv fn screen_cls() -> Class
+    @objc_class("NSMenu") priv fn menu_cls() -> Class
+    @objc_class("NSMenuItem") priv fn menu_item_cls() -> Class
+    @objc_class("NSPasteboard") priv fn pasteboard_cls() -> Class
+    @objc_class("NSDocumentController") priv fn document_controller_cls() -> Class
+
+    // Foundation
+    @objc("new") priv fn new_obj(cls: Class) -> Option<Obj>
+    @objc("count") priv fn count(a: Obj) -> u64
+    @objc("objectAtIndex:") priv fn at(a: Obj, i: u64) -> Option<Obj>
+    @objc("addObject:") priv fn add(a: Obj, item: Obj)
+    @objc("removeAllObjects") priv fn clear(a: Obj)
+    @objc("arrayWithObject:") priv fn array_with(cls: Class, item: Obj) -> Option<Obj>
+    @objc("stringWithUTF8String:") priv fn string(cls: Class, text: std.ffi.CStr) -> Option<Obj>
+    @objc("UTF8String") priv fn utf8(text: Obj) -> Option<std.ffi.CStr>
+    @objc("isEqualToString:") priv fn string_eq(a: Obj, b: Obj) -> bool
+    @objc("fileURLWithPath:") priv fn file_url(cls: Class, path: Obj) -> Option<Obj>
+    @objc("isFileURL") priv fn is_file_url(url: Obj) -> bool
+    @objc("path") priv fn path(url: Obj) -> Option<Obj>
+    @objc("isKindOfClass:") priv fn is_kind(obj: Obj, cls: Class) -> bool
+    @objc("respondsToSelector:") priv fn responds(obj: Obj, sel: Sel) -> bool
+
+    // Application and events
+    @objc("sharedApplication") priv fn shared_app(cls: Class) -> Option<Obj>
+    @objc("allowsAutomaticWindowTabbing") priv fn auto_tabbing(cls: Class) -> bool
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    priv fn other_event(cls: Class, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, data1: i64, data2: i64) -> Option<Obj>
+    @objc("postEvent:atStart:") priv fn post_event(app: Obj, event: Obj, at_start: bool)
+
+    // Menus
+    @objc("mainMenu") priv fn main_menu(app: Obj) -> Option<Obj>
+    @objc("numberOfItems") priv fn item_count(menu: Obj) -> i64
+    @objc("itemAtIndex:") priv fn item_at(menu: Obj, i: i64) -> Option<Obj>
+    @objc("removeItemAtIndex:") priv fn remove_item_at(menu: Obj, i: i64)
+    @objc("addItem:") priv fn add_item(menu: Obj, item: Obj)
+    @objc("addItemWithTitle:action:keyEquivalent:")
+    priv fn add_item_titled(menu: Obj, title: Obj, action: Option<Sel>, key: Obj) -> Option<Obj>
+    @objc("insertItemWithTitle:action:keyEquivalent:atIndex:")
+    priv fn insert_item_titled(menu: Obj, title: Obj, action: Option<Sel>, key: Obj, index: i64) -> Option<Obj>
+    @objc("separatorItem") priv fn separator_item(cls: Class) -> Option<Obj>
+    @objc("submenu") priv fn submenu(item: Obj) -> Option<Obj>
+    @objc("setSubmenu:") priv fn set_submenu(item: Obj, menu: Obj)
+    @objc("title") priv fn title(obj: Obj) -> Option<Obj>
+    @objc("setTitle:") priv fn set_title(obj: Obj, title: Obj)
+    @objc("tag") priv fn tag(item: Obj) -> i64
+    @objc("setTag:") priv fn set_tag(item: Obj, tag: i64)
+    @objc("setTarget:") priv fn set_target(item: Obj, target: Obj)
+    @objc("setState:") priv fn set_state(item: Obj, state: i64)
+    @objc("setKeyEquivalentModifierMask:") priv fn set_key_mask(item: Obj, mask: u64)
+    @objc("representedObject") priv fn represented(item: Obj) -> Option<Obj>
+    @objc("setRepresentedObject:") priv fn set_represented(item: Obj, value: Obj)
+    @objc("isSeparatorItem") priv fn is_separator(item: Obj) -> bool
+    @objc("keyEquivalent") priv fn key_equivalent(item: Obj) -> Option<Obj>
+    @objc("keyEquivalentModifierMask") priv fn key_mask(item: Obj) -> u64
+    @objc("action") priv fn action(item: Obj) -> Option<Sel>
+    @objc("menu") priv fn menu_of(item: Obj) -> Option<Obj>
+    @objc("indexOfItem:") priv fn index_of_item(menu: Obj, item: Obj) -> i64
+    @objc("performActionForItemAtIndex:") priv fn perform_item(menu: Obj, index: i64)
+
+    // Windows
+    @objc("windows") priv fn windows(app: Obj) -> Option<Obj>
+    @objc("windowWithWindowNumber:") priv fn window_numbered(app: Obj, number: i64) -> Option<Obj>
+    @objc("delegate") priv fn delegate(obj: Obj) -> Option<Obj>
+    @objc("windowNumber") priv fn window_number(win: Obj) -> i64
+    @objc("isVisible") priv fn is_visible(win: Obj) -> bool
+    @objc("isKeyWindow") priv fn is_key(win: Obj) -> bool
+    @objc("frame") priv fn frame(obj: Obj) -> Rect
+    @objc("setFrame:display:") priv fn set_frame(win: Obj, move frame: Rect, display: bool)
+    @objc("screens") priv fn screens(cls: Class) -> Option<Obj>
+    @objc("registerForDraggedTypes:") priv fn register_dragged(win: Obj, types: Obj)
+
+    // Drops
+    @objc("draggingPasteboard") priv fn dragging_pasteboard(info: Obj) -> Option<Obj>
+    @objc("draggingDestinationWindow") priv fn dragging_window(info: Obj) -> Option<Obj>
+    @objc("readObjectsForClasses:options:") priv fn read_objects(pb: Obj, classes: Obj, options: Option<Obj>) -> Option<Obj>
+    @objc("pasteboardWithUniqueName") priv fn unique_pasteboard(cls: Class) -> Option<Obj>
+    @objc("clearContents") priv fn clear_contents(pb: Obj) -> i64
+    @objc("writeObjects:") priv fn write_objects(pb: Obj, objects: Obj) -> bool
+    @objc("releaseGlobally") priv fn release_globally(pb: Obj)
+    @objc("performDragOperation:") priv fn send_perform_drag(delegate: Obj, info: Obj) -> bool
+
+    // Recent documents
+    @objc("sharedDocumentController") priv fn shared_documents(cls: Class) -> Option<Obj>
+    @objc("noteNewRecentDocumentURL:") priv fn note_recent_url(dc: Obj, url: Obj)
+    @objc("recentDocumentURLs") priv fn recent_urls(dc: Obj) -> Option<Obj>
+    @objc("clearRecentDocuments:") priv fn clear_recent(dc: Obj, sender: Option<Obj>)
+}
+
+// `std.os.target_os() == 1u8` is true on every Darwin target. Each function below that calls
+// `Sys` writes that test itself, with the literal: the compiler refuses a macOS-only foreign
+// symbol that is reachable in a function body on another target, it decides that per function
+// (not per call graph), and it only folds the literal form (a named constant is not folded).
+// With it, Linux, Windows and Wasm builds reference no Objective-C symbol.
+
+priv fn class_obj(c: Class) -> Obj { Obj { raw: c.raw } }
+
+priv fn on_main() -> bool needs { Sys } {
+    if std.os.target_os() == 1u8 { Sys.on_main() != 0i32 } else { false }
+}
+
+/// The selector named `name`.
+priv fn sel(name: str) -> Option<Sel> needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        provide { std.mem.Arena } {
+            try { .Some(Sys.sel_register(std.ffi.CStr.from_str(name)?)) } catch { std.Malformed { .. } => .None }
+        }
+    } else {
+        .None
+    }
+}
+
+/// The class named `name`, if the program has one.
+priv fn class_named(name: str) -> Option<Class> needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        provide { std.mem.Arena } {
+            try { Sys.get_class(std.ffi.CStr.from_str(name)?) } catch { std.Malformed { .. } => .None }
+        }
+    } else {
+        .None
+    }
+}
+
+/// An autoreleased `NSString` of `text`; `None` when `text` holds a NUL byte.
+priv fn ns(text: str) -> Option<Obj> needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        provide { std.mem.Arena } {
+            try { Sys.string(Sys.string_cls(), std.ffi.CStr.from_str(text)?) } catch { std.Malformed { .. } => .None }
+        }
+    } else {
+        .None
+    }
+}
+
+/// A copy of the `NSString` `text`; empty when it is not valid UTF-8.
+priv fn text_of(text: Obj) -> str needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        if Sys.utf8(text) is .Some(c) { c.to_str() ?? "" } else { "" }
+    } else {
+        ""
+    }
+}
+
+/// The value kept on `owner` under the key `name`.
+priv fn assoc(owner: Obj, name: str) -> Option<Obj> needs { Sys } {
+    let .Some(key) = sel(name) else { return .None }
+    if std.os.target_os() == 1u8 { Sys.get_assoc(owner, key) } else { .None }
+}
+
+/// Keeps `value` on `owner` under the key `name` (retained by the association).
+priv fn set_assoc(owner: Obj, name: str, value: Obj) -> bool needs { Sys } {
+    let .Some(key) = sel(name) else { return false }
+    if std.os.target_os() == 1u8 {
+        Sys.set_assoc(owner, key, value, ASSOC_RETAIN)
+        Sys.get_assoc(owner, key) is .Some(_)
+    } else {
+        false
+    }
+}
+
+/// A new, empty `NSMutableArray` kept on `owner` under `name`, or the one already there.
+priv fn queue_on(owner: Obj, name: str) -> Option<Obj> needs { Sys } {
+    if assoc(owner, name) is .Some(q) { return .Some(q) }
+    if std.os.target_os() == 1u8 {
+        let .Some(arr) = Sys.new_obj(Sys.mutable_array_cls()) else { return .None }
+        // The owner keeps the queue (retained by the association); drop the `+1` from `new`.
+        let kept = set_assoc(owner, name, arr)
+        Sys.release(arr)
+        if kept { .Some(arr) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Copies the `NSString`s of `q` out and empties it.
+priv fn drain(q: Obj) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    if std.os.target_os() == 1u8 {
+        let n = Sys.count(q)
+        for i in 0..n {
+            if Sys.at(q, i) is .Some(text) { out.push(text_of(text)) }
+        }
+        Sys.clear(q)
+    }
+    out
+}
+
+/// Whether the `ui` host has created `NSApplication` and its menu bar. The host does that when
+/// the first window opens (`ensure_app_initialized`) and turns automatic window tabbing off in
+/// the same step, which is the one trace of it that can be read without creating the
+/// application object ourselves. Creating it early would change the host's start-up (it keeps
+/// the activation policy of an application object it did not create).
+priv fn host_ready() -> bool needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        if Sys.on_main() == 0i32 { return false }
+        if class_named(HOST_APP_DELEGATE) is .None { return false }
+        !Sys.auto_tabbing(Sys.window_cls())
+    } else {
+        false
+    }
+}
+
+/// `NSApp`, once the host has created it.
+priv fn app() -> Option<Obj> needs { Sys } {
+    if !host_ready() { return .None }
+    if std.os.target_os() == 1u8 { Sys.shared_app(Sys.application_cls()) } else { .None }
+}
+
+/// Posts the host's wake sentinel (an application-defined `NSEvent`, as `post_wakeup_event` in
+/// `shell_mac.m` does) so a blocked `Runner.next` / `WindowHost.wait` returns now. Delegate and
+/// menu callbacks run inside AppKit's event fetch and would not end the wait by themselves.
+priv fn wake(target: Obj) needs { Sys } {
+    if std.os.target_os() == 1u8 {
+        let ev = Sys.other_event(Sys.event_cls(), EVENT_APPLICATION_DEFINED, move Point { x: 0.0f64, y: 0.0f64 }, 0u64, 0.0, 0i64, .None, 0i16, 0i64, 0i64)
+        if ev is .Some(e) { Sys.post_event(target, e, false) }
+    }
+}
+
+/// The class that owns this package's menu target and queues, registered on first use.
+priv fn state_class() -> Option<Class> needs { Sys } {
+    if class_named(STATE_CLASS) is .Some(cls) { return .Some(cls) }
+    if std.os.target_os() == 1u8 {
+        provide { std.mem.Arena } {
+            let name = try { std.ffi.CStr.from_str(STATE_CLASS)? } catch { std.Malformed { .. } => { return .None } }
+            let .Some(cls) = Sys.allocate_pair(Sys.object_cls(), name, 0u64) else { return .None }
+            let .Some(action) = sel(MENU_ACTION) else { return .None }
+            let .Some(validate) = sel("validateMenuItem:") else { return .None }
+            let _ = Sys.add_method1(cls, action, Sys.menu_action_cb(), std.ffi.cstr_static("v@:@"))
+            let _ = Sys.add_method1_bool(cls, validate, Sys.validate_item_cb(), std.ffi.cstr_static("B@:@"))
+            Sys.register_pair(cls)
+            .Some(cls)
+        }
+    } else {
+        .None
+    }
+}
+
+/// The queue named `name` on the state class.
+priv fn state_queue(name: str) -> Option<Obj> needs { Sys } {
+    let .Some(cls) = state_class() else { return .None }
+    queue_on(class_obj(cls), name)
+}
