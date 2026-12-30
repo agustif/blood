@@ -136,24 +136,14 @@ pub fn vis_bytes_split(ab: [u8], lo: u64, hi: u64) -> Option<(u64, u64)> {
     .None
 }
 
-priv fn vis_parse_hex_u64(ab: [u8], off: u64) -> Option<u64> {
-    let acc: u64 = 0
-    for i in 0..16u64 {
-        let b = ab[off + i]
-        if !std.enc.is_lower_hex_byte(b) { return .None }
-        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
-        acc = (acc << 4) | nib.to_u64()
-    }
-    .Some(acc)
-}
-
 /// `(pkg, label)` of a well-formed `~impl:<32-lower-hex>:<label>` key, or `None` otherwise.
 priv fn vis_impl_parts(key: str) -> Option<(blood.PackageId, str)> {
     if !vis_is_impl(key) { return .None }
     let bytes: [u8] = key
     let .Some((start, colon)) = vis_bytes_split(bytes, 0, key.len) else { return .None }
-    let .Some(hi) = vis_parse_hex_u64(bytes, start) else { return .None }
-    let .Some(lo) = vis_parse_hex_u64(bytes, start + 16) else { return .None }
+    let hi_opt: Option<u64> = try std.num.parse_u64_radix(key[start..start + 16], 16)
+    let lo_opt: Option<u64> = try std.num.parse_u64_radix(key[start + 16..colon], 16)
+    let (.Some(hi), .Some(lo)) = (hi_opt, lo_opt) else { return .None }
     .Some((blood.PackageId { hi, lo }, key[colon + 1..key.len].clone()))
 }
 

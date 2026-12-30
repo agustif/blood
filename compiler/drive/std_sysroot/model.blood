@@ -330,7 +330,7 @@ fn QueryStd.first_collision(lib: QueryStd, cand: blood.ingest.Candidate) -> Opti
 }
 
 /// Located `duplicate_definition` faults for local declarations whose store name collides with a
-/// mounted library row (such as a public `BindKey.Impl` marker skipped by `bind_store_name`).
+/// mounted library row (such as a seeded `BindKey.Impl` marker without a retained store name).
 /// Returns `.None` when a colliding projection has no local `Move.Set` path so callers fail closed.
 priv fn query_std_collision_faults(
     files: [StdFile],

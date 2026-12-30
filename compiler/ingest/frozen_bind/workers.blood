@@ -86,10 +86,6 @@ priv fn fb_unit_pkg(list: UnitList, pkgs: view Vec<blood.PkgMeta>, i: u64) -> bl
     }
 }
 
-priv fn fb_pkg_at(unit_pkgs: [blood.PackageId], i: u64, path: str) -> blood.PackageId {
-    if i < unit_pkgs.len { unit_pkgs[i] } else { package_of_path(path) }
-}
-
 /// Hoisted LPT unit partition across all `0..chunk_count` chunks in one sort + one greedy pass,
 /// weighted by each unit's text length, returning `(flat_indices, chunk_offsets)` so workers
 /// slice `flat_indices[offs[c]..offs[c + 1]]` with zero per-worker sorting or bin-packing.
@@ -150,7 +146,7 @@ priv fn fb_m1_of_ex_scratch(
     u: SourceUnit,
     need: M1Needs,
     mut scratch: blood.ParseScratch,
-    pkg: Option<blood.PackageId> = .None,
+    pkg: blood.PackageId,
 ) -> M1FileInfo {
     // Only skip bodies when discarding the Surface and not collecting body-level lazy_meta refs.
     let skip = need.skip_bodies && !need.lazy_meta
@@ -162,8 +158,7 @@ priv fn fb_m1_of_ex_scratch(
     } else {
         move parsed
     }
-    let resolved_pkg = pkg ?? package_of_path(u.path)
-    let (info, surf) = fb_m1_from_parsed(u, resolved_pkg, need, move parsed)
+    let (info, surf) = fb_m1_from_parsed(u, pkg, need, move parsed)
     match move surf {
         .Some(s) => blood.parse_scratch_recycle(mut scratch, move s)
         .None => ()
@@ -177,10 +172,9 @@ priv fn fb_m1_of_keep_scratch(
     u: SourceUnit,
     need: M1Needs,
     mut scratch: blood.ParseScratch,
-    pkg: Option<blood.PackageId> = .None,
+    pkg: blood.PackageId,
 ) -> (M1FileInfo, Option<blood.Surface>) {
-    let resolved_pkg = pkg ?? package_of_path(u.path)
-    fb_m1_from_parsed(u, resolved_pkg, need, cold_parse_unit_with_scratch(u, mut scratch))
+    fb_m1_from_parsed(u, pkg, need, cold_parse_unit_with_scratch(u, mut scratch))
 }
 
 priv fn fb_m1_from_parsed(
@@ -212,13 +206,9 @@ priv fn fb_m1_at_ex(
     mut scratch: blood.ParseScratch,
 ) -> M1FileInfo {
     match list {
-        .Units { units } => {
-            let pkg = fb_pkg_at(unit_pkgs, i, units[i].path)
-            fb_m1_of_ex_scratch(units[i], need, mut scratch, .Some(pkg))
-        }
+        .Units { units } => fb_m1_of_ex_scratch(units[i], need, mut scratch, unit_pkgs[i])
         .Ops { ops, order } => if ops[order[i]] is DeltaOp.Upsert { unit } {
-            let pkg = fb_pkg_at(unit_pkgs, i, unit.path)
-            fb_m1_of_ex_scratch(unit, need, mut scratch, .Some(pkg))
+            fb_m1_of_ex_scratch(unit, need, mut scratch, unit_pkgs[i])
         } else {
             M1FileInfo { origin: UnitOrigin.Snippet { file: "" }, ns: "" }
         }
@@ -233,13 +223,9 @@ priv fn fb_m1_at_keep(
     mut scratch: blood.ParseScratch,
 ) -> (M1FileInfo, Option<blood.Surface>) {
     match list {
-        .Units { units } => {
-            let pkg = fb_pkg_at(unit_pkgs, i, units[i].path)
-            fb_m1_of_keep_scratch(units[i], need, mut scratch, .Some(pkg))
-        }
+        .Units { units } => fb_m1_of_keep_scratch(units[i], need, mut scratch, unit_pkgs[i])
         .Ops { ops, order } => if ops[order[i]] is DeltaOp.Upsert { unit } {
-            let pkg = fb_pkg_at(unit_pkgs, i, unit.path)
-            fb_m1_of_keep_scratch(unit, need, mut scratch, .Some(pkg))
+            fb_m1_of_keep_scratch(unit, need, mut scratch, unit_pkgs[i])
         } else {
             (M1FileInfo { origin: UnitOrigin.Snippet { file: "" }, ns: "" }, .None)
         }
@@ -252,10 +238,11 @@ priv fn fb_m1_at_keep(
 priv fn fb_m1_chunk(
     job: FrozenM1Job,
     units: UnitList,
-    unit_pkgs: [blood.PackageId] = [],
+    unit_pkgs: [blood.PackageId],
 ) -> Vec<FbM1Row> {
     let indices: [u64] = job.indices
     let n = fb_unit_len(units)
+    assert unit_pkgs.len == n
     let out: Vec<FbM1Row> = Vec.with_capacity(indices.len)
     let scratch = blood.parse_scratch_new()
     for i in indices {

@@ -9,9 +9,10 @@ priv fn frozen_m1_par_inner_list(
     workers: u64,
     need: M1Needs,
     keep_surface: bool,
-    unit_pkgs: [blood.PackageId] = [],
+    unit_pkgs: [blood.PackageId],
 ) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
     let n = fb_unit_len(units)
+    assert unit_pkgs.len == n
     let chunks = fb_chunks(workers, n)
     if chunks <= 1 {
         if keep_surface { return frozen_m1_local_keep_list(units, unit_pkgs, need) }
@@ -64,6 +65,7 @@ priv fn frozen_m1_local_keep_list(
     need: M1Needs,
 ) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
     let n = fb_unit_len(units)
+    assert unit_pkgs.len == n
     let infos: Vec<M1FileInfo> = Vec.with_capacity<M1FileInfo>(n)
     let surfs: Vec<Option<blood.Surface>> = Vec.with_capacity<Option<blood.Surface>>(n)
     let scratch = blood.parse_scratch_new()

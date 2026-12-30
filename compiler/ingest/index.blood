@@ -280,6 +280,29 @@ priv fn bind_store_name(key: BindKey) -> Option<str> {
     }
 }
 
+/// Store binding name for an indexed `(key, lineage)` row, reading retained written-impl spellings
+/// from `ix.impl_names` when `key` is `BindKey.Impl`.
+priv fn ix_entry_store_name(ix: NameIndex, key: BindKey, lineage: Lineage) -> Option<str> {
+    match key {
+        BindKey.Impl { .. } => {
+            if ix.impl_names.len() == 0 { .None } else { ix.impl_names.get_cloned(lineage) }
+        }
+        _ => bind_store_name(key)
+    }
+}
+
+/// Store binding name for `key` in `ix`, including retained written-impl spellings.
+priv fn ix_store_name(ix: NameIndex, key: BindKey) -> Option<str> {
+    match key {
+        BindKey.Impl { .. } => {
+            if ix.impl_names.len() == 0 { return .None }
+            let .Some(entry) = ix.entries.get_view(key) else { return .None }
+            ix.impl_names.get_cloned(entry.lineage)
+        }
+        _ => bind_store_name(key)
+    }
+}
+
 priv fn ix_priv_short_key(pkgs: view Vec<blood.PkgMeta>, key: BindKey) -> Option<(NsShortKey, str)> {
     match key {
         BindKey.Item { scope: VisScope.Private { unit_path: file }, ns, name } => {
@@ -566,16 +589,18 @@ priv fn ix_drop_key_binding_side_tables(mut ix: NameIndex, key: BindKey) {
 }
 
 /// Drop every immediately evicted `NameIndex` side table for `(key, lineage)` without touching
-/// `entries` or `by_file`, in order: `used_lineages`, `trait_attr_roles`, `service_ops`, `reserved_members`, `test_lineages`, owner-lineage tables
+/// `entries` or `by_file`, in order: `used_lineages`, `trait_attr_roles`, `service_ops`,
+/// `reserved_members`, `impl_names`, `test_lineages`, owner-lineage tables
 /// (`type_owners`, `owner_homes`, `owner_seeds`), `priv_fold_lex`/`priv_fold_deps`, and `privs`.
 ///
-/// Eviction classification for all 26 `NameIndex` fields:
+/// Eviction classification for all 27 `NameIndex` fields:
 /// - Primary / immutable / config (managed outside side-table eviction): `frozen`, `pkgs`,
 ///   `entries`, `by_file`, `restage`.
 /// - Key-scoped, evicted immediately (here via `ix_drop_key_binding_side_tables`):
 ///   `priv_fold_lex`, `priv_fold_deps`, `privs`.
 /// - Lineage-scoped, evicted immediately when `lineage` retires (here; skipped by
-///   `adopt_binding_key`): `used_lineages`, `trait_attr_roles`, `type_owners`, `service_ops`, `reserved_members`, `test_lineages`, `owner_homes`, `owner_seeds` (callers
+///   `adopt_binding_key`): `used_lineages`, `trait_attr_roles`, `type_owners`, `service_ops`,
+///   `reserved_members`, `impl_names`, `test_lineages`, `owner_homes`, `owner_seeds` (callers
 ///   that must keep `type_owners`, such as `sv3_fold_and_stage_records`, use
 ///   `ix_forget_owner_cache` instead).
 /// - Key-scoped, deferred to `sv3_refresh_expand_leaf_digests` (`sv3_prune_digests`):
@@ -592,6 +617,7 @@ priv fn ix_drop_key_side_tables(mut ix: NameIndex, key: BindKey, lineage: Lineag
     if ix.trait_attr_roles.len() > 0 { let _ = ix.trait_attr_roles.remove(lineage) }
     if ix.service_ops.len() > 0 { let _ = ix.service_ops.remove(lineage) }
     if ix.reserved_members.len() > 0 { let _ = ix.reserved_members.remove(lineage) }
+    if ix.impl_names.len() > 0 { let _ = ix.impl_names.remove(lineage) }
     if ix.test_lineages.len() > 0 { let _ = ix.test_lineages.remove(lineage) }
     let _ = ix_forget_owner_lineage(mut ix, lineage)
     ix_drop_key_binding_side_tables(mut ix, key)
