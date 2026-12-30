@@ -1,0 +1,33 @@
+/// Deterministic in-memory `Host` test double (`Host.Memory`) and its control service
+/// (`MemoryCtrl`). Each `provide { ui.documents.Host.Memory }` block starts with fresh state.
+namespace ui.documents
+
+priv struct MemoryState {
+    priv installs: u64,
+    priv paths: Vec<str>,
+}
+
+/// Control handle paired with `Host.Memory`.
+pub service MemoryCtrl {
+    /// Queues `paths` as if the system had asked the app to open them.
+    fn open(paths: Vec<str>)
+    /// How many times `install` was called.
+    fn installs() -> u64
+}
+
+/// Pure `Host` layer for unit tests on every platform. `install` always answers `Ready`.
+pub layer Host.Memory: Host, MemoryCtrl {
+    let state: Shared<Mutex<MemoryState>> = Shared.new_mutex(MemoryState { installs: 0u64, paths: [] })
+
+    fn open(paths: Vec<str>) {
+        state.with_mutex { mut st => for p in paths { st.paths.push(p.clone()) } }
+    }
+    fn installs() -> u64 { state.with_mutex { mut st => st.installs } }
+
+    fn install() -> Installed {
+        state.with_mutex { mut st => st.installs += 1u64 }
+        .Ready
+    }
+    fn pending() -> u64 { state.with_mutex { mut st => st.paths.len() } }
+    fn take() -> Vec<str> { state.with_mutex { mut st => std.mem.take(mut st.paths) } }
+}

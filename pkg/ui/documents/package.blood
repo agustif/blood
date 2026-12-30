@@ -1,0 +1,47 @@
+/// Open-document requests for desktop `ui` apps (`namespace ui.documents`): the file paths
+/// Finder / Launch Services asks the app to open (double-click, "Open With", `open -a App file`,
+/// files dropped on the Dock icon), on cold launch and while running. Pure Blood over `objc`;
+/// no C or Objective-C source. A no-op off macOS.
+Package {
+    name: "ui.documents"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "objc_autoreleasePoolPop",
+            "objc_autoreleasePoolPush",
+            "objc_getClass",
+            "objc_release",
+            "sel_registerName",
+            "blood_ui_documents_*",
+            "class_addMethod",
+            "class_getInstanceMethod",
+            "objc_getAssociatedObject",
+            "objc_setAssociatedObject",
+            "pthread_main_np",
+            "NSEvent",
+            "NSObject",
+            "NSString",
+            "NSURL",
+            "URLWithString:",
+            "application:openURLs:",
+            "stringWithUTF8String:",
+            "NSMutableArray",
+            "addObject:",
+            "count",
+            "isFileURL",
+            "new",
+            "objectAtIndex:",
+            "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+            "path",
+            "postEvent:atStart:",
+            "removeAllObjects",
+            "UTF8String",
+        ]
+        macos: Link {
+            frameworks: ["AppKit", "Foundation"]
+        }
+    }
+}

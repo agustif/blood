@@ -1,0 +1,217 @@
+/// Open-document requests for desktop `ui` apps.
+///
+/// macOS asks an application to open documents with an Apple event that AppKit turns into
+/// `-[NSApplicationDelegate application:openURLs:]`. The `ui` host's delegate class
+/// (`UiAppDelegate`, `pkg/ui/mac/shell_mac.m`) does not implement it, so the paths are dropped and
+/// AppKit shows its "cannot open files" alert. `install` adds that method to the host's delegate
+/// class through the Objective-C runtime, from Blood; the method queues the file paths, and
+/// `take` hands them to the app.
+///
+/// Everything here runs on the main thread: AppKit calls the delegate there, and the `ui` loop
+/// that calls `install`, `pending` and `take` is the main thread. The queue is an
+/// `NSMutableArray` owned by the Objective-C runtime (an associated object of the delegate
+/// class), so the package keeps no Blood global and needs no lock. Called off the main thread,
+/// `install` answers `Installed.OffMainThread` and `pending` / `take` answer nothing.
+namespace ui.documents
+
+/// What `install` did.
+@derive(Copy, Eq, Show)
+pub enum Installed {
+    /// The handler is in place (now or from an earlier call).
+    Ready,
+    /// Not macOS: there is nothing to install and `take` always answers no paths.
+    Unsupported,
+    /// The program does not link the `ui` macOS host (its delegate class is absent).
+    NoHost,
+    /// The host's delegate class already implements `application:openURLs:` itself.
+    HostHandles,
+    /// Called off the main thread.
+    OffMainThread,
+    /// The Objective-C runtime refused the queue or the method.
+    Failed,
+}
+
+/// `std.os.target_os()` tag for every Darwin target.
+priv const OS_DARWIN: u8 = 1u8
+
+/// The `ui` macOS host's application delegate class.
+priv const HOST_DELEGATE: str = "UiAppDelegate"
+/// The delegate method AppKit calls with the documents to open.
+priv const OPEN_URLS: str = "application:openURLs:"
+/// Never sent; its unique selector address keys the queue on the delegate class.
+priv const QUEUE_KEY: str = "blood_ui_documents_queue"
+/// `void (id self, SEL _cmd, NSApplication *app, NSArray<NSURL *> *urls)`.
+priv const OPEN_URLS_TYPES: str = "v@:@@"
+
+/// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`.
+priv const ASSOC_RETAIN: u64 = 1u64
+/// `NSEventTypeApplicationDefined`, the host's own wake sentinel (`post_wakeup_event`).
+priv const EVENT_APPLICATION_DEFINED: u64 = 15u64
+
+/// A borrowed Objective-C object the main thread reads inside one call; never stored in Blood.
+@derive(Copy)
+@repr(transparent) priv struct Obj { priv raw: u64 }
+
+/// An autorelease pool token (`objc_autoreleasePoolPush`).
+@derive(Copy)
+@repr(transparent) priv struct Pool { priv raw: u64 }
+
+/// The Objective-C runtime and AppKit calls behind `Host.Live`. Provide it at `main` beside
+/// `Host.Live`; every operation is private to this package.
+@target(os: "macos")
+pub extern service DocumentsSys {
+    priv fn on_main() -> i32 = "pthread_main_np"
+    priv fn sel_register(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName"
+    priv fn get_class(name: std.ffi.CStr) -> Option<objc.ObjcClass> = "objc_getClass"
+    priv fn pool_push() -> Option<Pool> = "objc_autoreleasePoolPush"
+    priv fn pool_pop(pool: Pool) = "objc_autoreleasePoolPop"
+    priv fn release(obj: Obj) = "objc_release"
+    priv fn add_method(cls: objc.ObjcClass, sel: objc.ObjcSel, imp: objc.Imp, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    priv fn instance_method(cls: objc.ObjcClass, sel: objc.ObjcSel) -> u64 = "class_getInstanceMethod"
+    priv fn set_assoc(owner: objc.ObjcClass, key: objc.ObjcSel, value: Obj, policy: u64) = "objc_setAssociatedObject"
+    priv fn get_assoc(owner: objc.ObjcClass, key: objc.ObjcSel) -> Option<Obj> = "objc_getAssociatedObject"
+    @c_symbol("blood_ui_documents_open_urls")
+    priv fn open_urls_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>) -> ()>
+
+    @objc_class("NSMutableArray") priv fn array_cls() -> objc.ObjcClass
+    @objc_class("NSEvent") priv fn event_cls() -> objc.ObjcClass
+    @objc("new") priv fn new_array(cls: objc.ObjcClass) -> Option<Obj>
+    @objc("count") priv fn count(a: Obj) -> u64
+    @objc("objectAtIndex:") priv fn at(a: Obj, i: u64) -> Option<Obj>
+    @objc("addObject:") priv fn add(a: Obj, item: Obj)
+    @objc("removeAllObjects") priv fn clear(a: Obj)
+    @objc("isFileURL") priv fn is_file_url(url: Obj) -> bool
+    @objc("path") priv fn path(url: Obj) -> Option<Obj>
+    @objc("UTF8String") priv fn utf8(text: Obj) -> Option<std.ffi.CStr>
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    priv fn other_event(cls: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, data1: i64, data2: i64) -> Option<Obj>
+    @objc("postEvent:atStart:") priv fn post_event(app: Obj, event: Obj, at_start: bool)
+}
+
+/// Open-document requests. `Host.Live` is the macOS implementation (a no-op elsewhere);
+/// `Host.Memory` is the test double.
+pub service Host {
+    /// Installs the open-document handler. Call once at startup, on the main thread, before the
+    /// first window opens: the `ui` host creates `NSApplication` and its delegate when the first
+    /// window opens, and the launch documents arrive right after. Calling it again is harmless.
+    fn install() -> Installed
+    /// How many paths are waiting; `0` before `install`, off macOS, or off the main thread.
+    fn pending() -> u64
+    /// Takes the paths the app was asked to open since the last call, in arrival order: absolute
+    /// file paths, already percent-decoded. Never blocks. Empty when nothing is waiting.
+    fn take() -> Vec<str>
+}
+
+/// Installs the open-document handler; see `Host.install`.
+pub fn install() -> Installed needs { Host } { Host.install() }
+/// How many paths are waiting; see `Host.pending`.
+pub fn pending() -> u64 needs { Host } { Host.pending() }
+/// Takes the waiting paths; see `Host.take`.
+pub fn take() -> Vec<str> needs { Host } { Host.take() }
+
+priv fn sel(name: str) -> objc.ObjcSel needs { DocumentsSys } {
+    provide { std.mem.Arena } {
+        DocumentsSys.sel_register(std.ffi.CStr.from_str(name) catch { _ => std.ffi.cstr_static("") })
+    }
+}
+
+priv fn host_class() -> Option<objc.ObjcClass> needs { DocumentsSys } {
+    provide { std.mem.Arena } {
+        DocumentsSys.get_class(std.ffi.CStr.from_str(HOST_DELEGATE) catch { _ => std.ffi.cstr_static("") })
+    }
+}
+
+/// The queue of pending `NSString` paths, or `None` before `install`.
+priv fn queue() -> Option<Obj> needs { DocumentsSys } {
+    let .Some(cls) = host_class() else { return .None }
+    DocumentsSys.get_assoc(cls, sel(QUEUE_KEY))
+}
+
+/// `-[UiAppDelegate application:openURLs:]`: queues each file URL's path and wakes the `ui` loop.
+/// AppKit calls it on the main thread, inside the host's event pump.
+@c_fn("blood_ui_documents_open_urls")
+pub fn open_urls_imp(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, app: Option<Obj>, urls: Option<Obj>) {
+    provide { DocumentsSys } {
+        let .Some(list) = urls else { return }
+        let .Some(q) = queue() else { return }
+        let n = DocumentsSys.count(list)
+        let queued = false
+        for i in 0..n {
+            if DocumentsSys.at(list, i) is .Some(url) {
+                if DocumentsSys.is_file_url(url) {
+                    if DocumentsSys.path(url) is .Some(p) {
+                        DocumentsSys.add(q, p)
+                        queued = true
+                    }
+                }
+            }
+        }
+        if queued { wake(app) }
+    }
+}
+
+/// Posts the host's wake sentinel so a blocked `Runner.next` / `WindowHost.wait` returns now.
+priv fn wake(app: Option<Obj>) needs { DocumentsSys } {
+    let .Some(target) = app else { return }
+    let ev = DocumentsSys.other_event(DocumentsSys.event_cls(), EVENT_APPLICATION_DEFINED, move objc.CgPoint { x: 0.0, y: 0.0 }, 0u64, 0.0, 0i64, .None, 0i16, 0i64, 0i64)
+    if ev is .Some(e) { DocumentsSys.post_event(target, e, false) }
+}
+
+priv fn install_darwin() -> Installed needs { DocumentsSys } {
+    if DocumentsSys.on_main() == 0i32 { return .OffMainThread }
+    let .Some(cls) = host_class() else { return .NoHost }
+    let key = sel(QUEUE_KEY)
+    if DocumentsSys.get_assoc(cls, key) is .Some(_) { return .Ready }
+    let open_urls = sel(OPEN_URLS)
+    if DocumentsSys.instance_method(cls, open_urls) != 0u64 { return .HostHandles }
+    let .Some(imp) = objc.Imp.from_c_fn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>) -> ()>(DocumentsSys.open_urls_cb()) else { return .Failed }
+    let .Some(arr) = DocumentsSys.new_array(DocumentsSys.array_cls()) else { return .Failed }
+    // The class keeps the queue (retained by the association); drop the `+1` from `new`.
+    DocumentsSys.set_assoc(cls, key, arr, ASSOC_RETAIN)
+    DocumentsSys.release(arr)
+    if DocumentsSys.get_assoc(cls, key) is .None { return .Failed }
+    let added = provide { std.mem.Arena } {
+        DocumentsSys.add_method(cls, open_urls, imp, std.ffi.CStr.from_str(OPEN_URLS_TYPES) catch { _ => std.ffi.cstr_static("") })
+    }
+    if added != 0u8 { .Ready } else { .Failed }
+}
+
+priv fn take_darwin() -> Vec<str> needs { DocumentsSys } {
+    let out: Vec<str> = []
+    if DocumentsSys.on_main() == 0i32 { return out }
+    let .Some(q) = queue() else { return out }
+    // `UTF8String` may autorelease its buffer; the paths are copied out before the pool pops.
+    let pool = DocumentsSys.pool_push()
+    let n = DocumentsSys.count(q)
+    for i in 0..n {
+        if DocumentsSys.at(q, i) is .Some(text) {
+            if DocumentsSys.utf8(text) is .Some(c) {
+                let p: str = c.to_str() ?? ""
+                if !p.is_empty() { out.push(p) }
+            }
+        }
+    }
+    DocumentsSys.clear(q)
+    if pool is .Some(tok) { DocumentsSys.pool_pop(tok) }
+    out
+}
+
+/// The macOS implementation; off macOS every call is a no-op (`Installed.Unsupported`, no paths).
+pub layer Host.Live: Host needs { DocumentsSys } {
+    fn install() -> Installed {
+        if std.os.target_os() != OS_DARWIN { return .Unsupported }
+        install_darwin()
+    }
+    fn pending() -> u64 {
+        if std.os.target_os() != OS_DARWIN { return 0u64 }
+        if DocumentsSys.on_main() == 0i32 { return 0u64 }
+        match queue() {
+            .Some(q) => DocumentsSys.count(q)
+            .None => 0u64
+        }
+    }
+    fn take() -> Vec<str> {
+        if std.os.target_os() != OS_DARWIN { return [] }
+        take_darwin()
+    }
+}

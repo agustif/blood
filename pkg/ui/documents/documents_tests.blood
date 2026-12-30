@@ -1,0 +1,92 @@
+/// Tests for `ui.documents`: the in-memory double everywhere, and on macOS the live handler
+/// driven through the Objective-C runtime against a stand-in for the `ui` host's delegate class
+/// (the real one lives in `pkg/ui/mac/shell_mac.m`, which this package does not link).
+namespace ui.documents
+
+test "Host.Memory queues paths in order and take drains them" {
+    provide { Host.Memory } {
+        assert pending() == 0u64 && take().len() == 0u64
+        assert install() == Installed.Ready && MemoryCtrl.installs() == 1u64
+        MemoryCtrl.open(["/tmp/a.md", "/tmp/b c.txt"])
+        MemoryCtrl.open(["/tmp/d.md"])
+        assert pending() == 3u64
+        let got = take()
+        assert got.len() == 3u64 && got[0] == "/tmp/a.md" && got[1] == "/tmp/b c.txt" && got[2] == "/tmp/d.md"
+        assert pending() == 0u64 && take().len() == 0u64
+    }
+}
+
+@target(os: "macos")
+priv extern service TestCocoa {
+    @objc_class("NSObject") fn object_cls() -> objc.ObjcClass
+    @objc_class("NSURL") fn url_cls() -> objc.ObjcClass
+    @objc_class("NSString") fn string_cls() -> objc.ObjcClass
+    @objc_class("NSMutableArray") fn array_cls() -> objc.ObjcClass
+    @objc("new") fn new_obj(cls: objc.ObjcClass) -> Option<Obj>
+    @objc("stringWithUTF8String:") fn string(cls: objc.ObjcClass, text: std.ffi.CStr) -> Option<Obj>
+    @objc("URLWithString:") fn url(cls: objc.ObjcClass, text: Obj) -> Option<Obj>
+    @objc("addObject:") fn add(a: Obj, item: Obj)
+    @objc("application:openURLs:") fn open_urls(delegate: Obj, app: Option<Obj>, urls: Obj)
+    fn release(obj: Obj) = "objc_release"
+    fn pool_push() -> Option<Pool> = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: Pool) = "objc_autoreleasePoolPop"
+}
+
+/// An autoreleased `NSString` of `text`.
+priv fn ns_string(text: str) -> Obj needs { TestCocoa } fails { std.Malformed, std.NotFound } {
+    provide { std.mem.Arena } {
+        match TestCocoa.string(TestCocoa.string_cls(), std.ffi.CStr.from_str(text)?) {
+            .Some(s) => s
+            .None => fail std.NotFound {}
+        }
+    }
+}
+
+/// Sends `application:openURLs:` to `delegate` with the URLs written in `texts` (percent-encoded,
+/// as Launch Services delivers them) plus one web URL, which the handler must skip.
+priv fn send_open(delegate: Obj, texts: [str]) needs { TestCocoa } fails { std.Malformed, std.NotFound } {
+    let .Some(urls) = TestCocoa.new_obj(TestCocoa.array_cls()) else { fail std.NotFound {} }
+    defer TestCocoa.release(urls)
+    for i in 0..texts.len() {
+        let .Some(u) = TestCocoa.url(TestCocoa.url_cls(), ns_string(texts[i])?) else { fail std.NotFound {} }
+        TestCocoa.add(urls, u)
+    }
+    let .Some(web) = TestCocoa.url(TestCocoa.url_cls(), ns_string("https://example.com/readme.md")?) else { fail std.NotFound {} }
+    TestCocoa.add(urls, web)
+    TestCocoa.open_urls(delegate, .None, urls)
+}
+
+test "Host.Live adds application:openURLs: to the host delegate class and delivers decoded file paths" {
+    if std.os.target_os() == 1u8 {
+        provide { DocumentsSys, Host.Live, TestCocoa, objc.ClassRuntime } {
+            // No `ui` host in this test binary: nothing to install on, nothing pending.
+            assert install() == Installed.NoHost
+            assert pending() == 0u64 && take().len() == 0u64
+
+            // A stand-in delegate class under the host's name.
+            let .Ok(b) = objc.allocate_class(TestCocoa.object_cls(), "UiAppDelegate") else { assert false; return }
+            let _ = objc.register_class(move b)
+            assert install() == Installed.Ready
+            assert install() == Installed.Ready
+            assert pending() == 0u64
+
+            let .Some(delegate) = DocumentsSys.get_class(std.ffi.cstr_static("UiAppDelegate")) else { assert false; return }
+            let .Some(pool) = TestCocoa.pool_push() else { assert false; return }
+            let .Some(inst) = TestCocoa.new_obj(delegate) else { assert false; return }
+            send_open(inst, ["file:///tmp/blood%20docs/a.md", "file:///tmp/blood%20docs/caf%C3%A9%20%E6%97%A5%E6%9C%AC.md"])?
+            assert pending() == 2u64
+            send_open(inst, ["file:///tmp/third.txt"])?
+            TestCocoa.release(inst)
+            // The queue owns the paths: they survive the pool the URLs were made in.
+            TestCocoa.pool_pop(pool)
+
+            assert pending() == 3u64
+            let got = take()
+            assert got.len() == 3u64
+            assert got[0] == "/tmp/blood docs/a.md"
+            assert got[1] == "/tmp/blood docs/caf\u{e9} \u{65e5}\u{672c}.md"
+            assert got[2] == "/tmp/third.txt"
+            assert pending() == 0u64 && take().len() == 0u64
+        }
+    }
+}
