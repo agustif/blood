@@ -1,0 +1,22 @@
+// Migration rules for v0.0.29 (schema_version 1).
+//
+// Struct-field additions and behavioral changes are recorded as type-keyed
+// `.Note` entries because fields are not top-level items.
+//
+// Other wire/behavioral changes without a single-symbol rewrite (for UPGRADE.md):
+// - Compatible signature changes (no caller edits needed; kept out of `.Note` to
+//   avoid noisy rewrite output): `std.BTreeMap` relaxes `V` to `V: ?Discard`
+//   (`K` stays `Discard`; paired with new `std.BTreeMap.into_values`) on `std.BTreeMap.new`,
+//   `std.BTreeMap.len`, `std.BTreeMap.is_empty`, `std.BTreeMap.get_view`,
+//   `std.BTreeMap.contains`, `std.BTreeMap.replace`, `std.BTreeMap.remove`,
+//   `std.BTreeMap.pop_first`, `std.BTreeMap.pop_last`, `std.BTreeMap.for_each`,
+//   `std.BTreeMap.for_each_range`, and `std.BTreeMap.keys_cloned`, plus
+//   `impl<K, V> std.Default for std.BTreeMap<K, V>`,
+//   `impl<K: std.Eq, V: std.Eq> std.Eq for std.BTreeMap<K, V>`, and
+//   `impl<K: std.Show, V: std.Show> std.Show for std.BTreeMap<K, V>`.
+
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: []
+}
