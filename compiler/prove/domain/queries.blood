@@ -216,13 +216,16 @@ priv fn vb_sub_rel_add_bound(mut sc: DiffScratch, f: FlowFacts, bits: u8, la: Af
             let Option.Some { value: d1 } = d1_o else { continue }
             let d2_o: Option<i64> = if sr.rhs.scale == 1 {
                 vb_u_diff_to_unit_le0(mut sc, f, y, y_hi, sr.rhs, rh_lo)
-            } else if y.scale == sr.rhs.scale {
-                // Both `y` and `sr.rhs` are exact unsigned scaled affines (`aff_span` checked above),
-                // so `y.root - sr.rhs.root <= u` implies `y - sr.rhs <= k * u + y.offset - sr.rhs.offset`.
+            } else if y.scale <= sr.rhs.scale {
+                // Both `y` and `sr.rhs` are exact unsigned affines (`aff_span` checked above), so
+                // `sr.rhs.root >= 0` and `1 <= y.scale <= sr.rhs.scale`. From
+                // `y.root - sr.rhs.root <= u`,
+                // `y.scale * y.root - sr.rhs.scale * sr.rhs.root <= y.scale * u`, so
+                // `y - sr.rhs <= y.scale * u + y.offset - sr.rhs.offset`.
                 let d_res: Option<i64> = Option.None
                 let overflow = false
                 if facts_diff_bound(f, y.root, sr.rhs.root, mut sc) is Option.Some(u) {
-                    match (mul_i64(sr.rhs.scale, u), sub_i64(y.offset, sr.rhs.offset)) {
+                    match (mul_i64(y.scale, u), sub_i64(y.offset, sr.rhs.offset)) {
                         (Option.Some(ku), Option.Some(doff)) => match add_i64(ku, doff) {
                             Option.Some(d) => if d <= 0 { d_res = Option.Some(d) }
                             Option.None => { overflow = true }
@@ -230,7 +233,10 @@ priv fn vb_sub_rel_add_bound(mut sc: DiffScratch, f: FlowFacts, bits: u8, la: Af
                         _ => { overflow = true }
                     }
                 }
-                if d_res is Option.None && !overflow && f.scaled_edges.len() >= 2 {
+                // Keep the scaled-bridge fallback on equal scales (matching
+                // `facts_proves_le_inner`) to avoid scanning bridges for unrelated unit adds.
+                if d_res is Option.None && !overflow && y.scale == sr.rhs.scale
+                    && f.scaled_edges.len() >= 2 {
                     if sub_i64(sr.rhs.offset, y.offset) is Option.Some(wi) {
                         if floor_div_pos(wi, sr.rhs.scale) is Option.Some(ui)
                             && facts_proves_scaled_bridge_any(f, ns, y.root, sr.rhs.root, ui, MAX_BRIDGE_DIFF_QUERIES, mut sc, true) {
